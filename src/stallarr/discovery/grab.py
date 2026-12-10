@@ -49,6 +49,10 @@ async def preflight(client: TorrentClient, scored: Scored, cfg: Config) -> None:
     """Raise GrabRefused unless every budget allows this grab."""
     disc = cfg.discovery
     size = scored.listing.size or 0
+    if not disc.category:
+        # The budget is counted over this category, so a blank one counts
+        # nothing and every grab would pass (R-01).
+        raise GrabRefused("set a category for grabs (Settings, Ratio builder); the disk budget counts it")
     if size <= 0:
         raise GrabRefused("size unknown, so the disk budget cannot be checked")
     if disc.max_disk_gb <= 0:
@@ -64,7 +68,14 @@ async def preflight(client: TorrentClient, scored: Scored, cfg: Config) -> None:
         )
 
     torrents = await client.list_torrents()
-    used = sum(t.size for t in torrents if disc.category and t.category == disc.category)
+    # Everything in the category, plus anything the builder added that has since
+    # been moved to another category: moving it must not free budget (R-01).
+    grabbed = await db.grabbed_hashes()
+    used = sum(
+        t.size
+        for t in torrents
+        if t.category == disc.category or t.infohash.lower() in grabbed
+    )
     budget = int(disc.max_disk_gb * GB)
     if used + size > budget:
         raise GrabRefused(

@@ -394,7 +394,7 @@ def build_router() -> APIRouter:
         wait = discovery.refresh_allowed_in()
         if wait:
             return {"ok": False, "detail": f"browsed recently; try again in {wait // 60 + 1} min"}
-        await discovery.run()
+        await discovery.run(force=True)
         return {"ok": True, "detail": f"{len(discovery.candidates)} candidate(s)"}
 
     @router.post("/discovery/grab", dependencies=guarded)

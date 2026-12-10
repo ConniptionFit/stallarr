@@ -1119,7 +1119,7 @@ async function loadDiscover() {
     b.max
       ? `Disk: <b>${bytes(b.used)}</b> of ${bytes(b.max)} in <code>${esc(b.category)}</code>`
       : '<span class="pill warn">no disk budget set: grabbing is off</span>',
-    b.free != null ? `${bytes(b.free)} free (floor ${bytes(b.min_free)})` : '',
+    b.free != null ? `<span title="${esc(b.free_scope || '')}">${bytes(b.free)} free (floor ${bytes(b.min_free)}, ${esc(b.free_scope || '')})</span>` : '',
     `up to ${b.max_grabs_per_day} grab(s) per tracker per day`,
     d.freeleech_only ? 'freeleech only' : 'paid downloads allowed',
     d.dry_run ? '<span class="pill warn">dry run</span>' : '',
@@ -1178,12 +1178,15 @@ function renderDiscover() {
         <td class="num">${c.size ? bytes(c.size) : '—'}</td>
         <td>${fl} ${extras}</td>
         <td><button class="tiny" data-grab="${esc(c.tracker)}|${esc(c.torrent_id)}"
+             data-name="${esc(c.name)}" data-size="${c.size ? bytes(c.size) : 'unknown size'}"
              ${canGrab ? '' : 'disabled title="Set a disk budget in Settings first"'}>Grab</button></td>
       </tr>`;
   }).join('');
 
   $$('[data-grab]', body).forEach((btn) => btn.addEventListener('click', async () => {
     const [trackerId, torrentId] = btn.dataset.grab.split('|');
+    // A grab commits disk space and a seeding obligation (R-10).
+    if (!window.confirm(`Grab "${btn.dataset.name}" (${btn.dataset.size}) from ${trackerId}?`)) return;
     btn.disabled = true;
     try {
       const res = await api('/discovery/grab', {

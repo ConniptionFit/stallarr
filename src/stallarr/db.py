@@ -165,6 +165,13 @@ CREATE TABLE IF NOT EXISTS discovered (
     PRIMARY KEY (tracker, torrent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_discovered_at ON discovered (grabbed_at DESC);
+
+-- When each tracker was last browsed. In sqlite so a restart or a settings
+-- save cannot reset the floor between two browses of the same site (R-07).
+CREATE TABLE IF NOT EXISTS browse_log (
+    tracker    TEXT PRIMARY KEY,
+    browsed_at INTEGER NOT NULL
+);
 """
 
 #: Columns added after a table first shipped. `CREATE TABLE IF NOT EXISTS` does
@@ -1003,6 +1010,27 @@ async def record_grab(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (tracker, torrent_id, infohash, name, size, score, strategy, free_pct, int(time.time())),
     )
+
+
+async def browse_times() -> dict[str, float]:
+    rows = await asyncio.to_thread(_rows, "SELECT tracker, browsed_at FROM browse_log", ())
+    return {r["tracker"]: float(r["browsed_at"]) for r in rows}
+
+
+async def stamp_browse(tracker: str, when: float) -> None:
+    await asyncio.to_thread(
+        _exec,
+        "INSERT INTO browse_log (tracker, browsed_at) VALUES (?, ?) "
+        "ON CONFLICT(tracker) DO UPDATE SET browsed_at = excluded.browsed_at",
+        (tracker, int(when)),
+    )
+
+
+async def grabbed_hashes() -> set[str]:
+    rows = await asyncio.to_thread(
+        _rows, "SELECT infohash FROM discovered WHERE infohash != ''", ()
+    )
+    return {r["infohash"].lower() for r in rows}
 
 
 async def grabbed_keys() -> set[tuple[str, str]]:

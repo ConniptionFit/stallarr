@@ -396,7 +396,7 @@ class TrackerPlugin:
         """
         return []
 
-    async def browse(self) -> list[TrackerListing]:
+    async def browse(self, freeleech_only: bool = False) -> list[TrackerListing]:
         """A page of the site's torrents with swarm stats, best candidates first.
 
         One request per call. The ratio builder calls it at most once per
