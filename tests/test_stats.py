@@ -213,13 +213,16 @@ class FakeClient:
     async def list_torrents(self):
         return self._torrents
 
+    async def connection_status(self):
+        return "connected"
+
     async def free_space(self):
         return None
 
 
 @pytest.mark.asyncio
 async def test_a_scan_counts_recoveries_and_records_library_totals(clean_db):
-    recovered = make_torrent(infohash=hexhash(), tags=["stallarr:working"], uploaded=2 * GiB)
+    recovered = make_torrent(infohash=hexhash(), tags=["stallarr:repairing"], uploaded=2 * GiB)
     svc = StallarrService(Config())
     svc.client = FakeClient([recovered])
     svc.router = router()

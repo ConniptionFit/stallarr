@@ -32,6 +32,7 @@ def notifier(**kwargs):
 
     async def capture(title, fields, severity):
         sent.append((title, fields, severity))
+        return True
 
     n._send = capture  # type: ignore[method-assign]
     return n, sent

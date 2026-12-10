@@ -4,6 +4,7 @@ const SEV = ['ok', 'info', 'warn', 'crit'];
 const SENTINEL = '__SET__';
 const state = {
   config: null,
+  trackerClear: {},
   plugins: [],
   meta: { env_pinned: {} },
   activeTab: 'dashboard',
@@ -89,6 +90,8 @@ const FRIENDLY = {
   unregistered: 'Deleted on tracker',
   tracker_down: 'Tracker unreachable',
   tracker_auth: 'Tracker rejected passkey',
+  tracker_account: 'Tracker refuses the account or client',
+  in_moderation: 'Held in moderation',
   not_announcing: 'Not announcing',
   stalled_download: 'Download stalled',
   stalled_upload: 'Seeding, not uploading',
@@ -158,6 +161,10 @@ async function boot() {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#logout').hidden = !status.auth_required;
+  $('#logout-all').hidden = !status.auth_required;
+  // Open instances say so on every page: anything that can reach the port has
+  // the whole API.
+  $('#open-banner').hidden = status.auth_required;
   $('#whoami').textContent = status.user && status.user !== 'local' ? status.user : '';
   $('#whoami').hidden = !$('#whoami').textContent;
   // meta first: renderSettings needs env_pinned to know what to lock.
@@ -184,6 +191,12 @@ $('#login-form').addEventListener('submit', async (event) => {
 
 $('#logout').addEventListener('click', async () => {
   await api('/auth/logout', { method: 'POST' });
+  location.reload();
+});
+
+$('#logout-all').addEventListener('click', async () => {
+  if (!window.confirm('Sign out every browser, including this one?')) return;
+  await api('/auth/logout-all', { method: 'POST' });
   location.reload();
 });
 
@@ -240,6 +253,16 @@ async function refreshOnce() {
     configBanner.textContent = status.config_error
       ? `Settings file not loaded: ${status.config_error}. Fix or restore the file (a config.json.bak may exist) and restart. Nothing will be saved until then.`
       : '';
+
+    const connBanner = $('#connection-banner');
+    const conn = status.connection;
+    connBanner.hidden = !(conn === 'disconnected' || conn === 'firewalled');
+    connBanner.textContent = conn === 'disconnected'
+      ? 'qBittorrent reports no network connection (VPN or port forward down?). Repairs are paused until it reconnects.'
+      : conn === 'firewalled'
+        ? 'qBittorrent reports it is firewalled: it can download but cannot accept incoming connections, so seeding will be slow.'
+        : '';
+    connBanner.classList.toggle('danger-card', conn === 'disconnected');
 
     // Rebuilding the dashboard's tables while another tab is showing is pure
     // DOM churn: clicking back to it calls refresh() first anyway.
@@ -1445,8 +1468,9 @@ function renderTrackerDetail(trackerStatus = {}) {
       ? (pending ? draft[field.name] : '')
       : field.kind === 'list' ? (value || []).join(', ')
         : field.kind === 'optnumber' ? (value ?? '') : (value || '');
+    const clearing = field.secret && (state.trackerClear[plugin.id] || new Set()).has(field.name);
     const placeholder = field.secret
-      ? (isSet ? 'saved — leave blank to keep' : 'not set')
+      ? (clearing ? 'will be cleared when you save' : isSet ? 'saved — leave blank to keep' : 'not set')
       : (field.placeholder || (field.name === 'url' ? plugin.default_url : '') || '');
     return `
       <div class="field">
@@ -1454,6 +1478,8 @@ function renderTrackerDetail(trackerStatus = {}) {
         <input data-field="${field.name}" data-kind="${field.kind || (field.secret ? 'secret' : 'text')}"
                type="${field.secret ? 'password' : 'text'}" title="${esc(field.hint || '')}"
                value="${esc(shown)}" placeholder="${esc(placeholder)}">
+        ${field.secret && isSet && !clearing
+          ? `<button type="button" class="ghost small" data-clear="${field.name}">Clear saved value</button>` : ''}
         ${field.hint ? `<span class="muted hint">${esc(field.hint)}</span>` : ''}
       </div>`;
   }).join('');
@@ -1469,9 +1495,34 @@ function renderTrackerDetail(trackerStatus = {}) {
         <label class="inline">
           <input type="checkbox" data-field="enabled" ${cfg.enabled ? 'checked' : ''}> enabled
         </label>
+        ${state.config.trackers && state.config.trackers[plugin.id]
+          ? '<button type="button" class="ghost small" id="remove-tracker">Remove</button>' : ''}
       </div>
       <div class="plugin-fields">${fields}</div>
     </div>`;
+
+  host.querySelectorAll('[data-clear]').forEach((btn) => btn.addEventListener('click', () => {
+    captureTrackerDraft();
+    (state.trackerClear[plugin.id] ||= new Set()).add(btn.dataset.clear);
+    captureTrackerDraft();
+    renderTrackerDetail(trackerStatus);
+  }));
+  const removeBtn = host.querySelector('#remove-tracker');
+  if (removeBtn) {
+    removeBtn.addEventListener('click', async () => {
+      if (!window.confirm(`Remove ${plugin.name} and its saved credentials?\nA tracker imported from Prowlarr will not be imported again.`)) return;
+      try {
+        await api(`/trackers/${encodeURIComponent(plugin.id)}`, { method: 'DELETE' });
+        delete state.trackerDraft[plugin.id];
+        await loadConfig();
+        await loadPlugins();
+        renderPlugins();
+        toast('Tracker removed', 'good');
+      } catch (err) {
+        toast(err.message, 'bad');
+      }
+    });
+  }
 
   host.querySelectorAll('[data-field]').forEach((el) => {
     el.addEventListener('input', captureTrackerDraft);
@@ -1536,6 +1587,7 @@ function captureTrackerDraft() {
       // A stored secret never reaches the browser, so a blank box means
       // "keep what is stored" and only a typed value is a change.
       if (el.value !== '') draft[field.name] = el.value;
+      else if ((state.trackerClear[id] || new Set()).has(field.name)) draft[field.name] = '';
       return;
     }
     if (field.kind === 'checkbox') {
@@ -1578,6 +1630,7 @@ $('#save-trackers').addEventListener('click', async () => {
   try {
     await saveConfig({ trackers });
     state.trackerDraft = {};
+    state.trackerClear = {};
     renderPlugins();
     $('#trackers-saved').textContent = 'Saved.';
     toast('Tracker settings saved', 'good');
@@ -1899,7 +1952,7 @@ const SETTINGS_SCHEMA = [
   { path: 'notify.telegram_chat_id', label: 'Telegram chat ID' },
   { path: 'notify.ntfy_enabled', label: 'ntfy enabled', type: 'checkbox' },
   { path: 'notify.ntfy_url', label: 'ntfy server' },
-  { path: 'notify.ntfy_topic', label: 'ntfy topic' },
+  { path: 'notify.ntfy_topic', label: 'ntfy topic (hidden while no token protects it)', type: 'password' },
   { path: 'notify.ntfy_token', label: 'ntfy access token (optional)', type: 'password' },
   { path: 'notify.ntfy_username', label: 'ntfy username (optional)' },
   { path: 'notify.ntfy_password', label: 'ntfy password (optional)', type: 'password' },
@@ -1908,8 +1961,12 @@ const SETTINGS_SCHEMA = [
   { path: 'notify.dedupe_hours', label: 'Repeat alert after (hours)', type: 'number' },
 
   { group: 'Web' },
-  { path: 'web.password', label: 'WebUI password (blank = open)', type: 'password' },
+  { path: 'web.password', label: 'WebUI password (blank keeps it; Clear removes it and opens the dashboard)', type: 'password' },
   { path: 'web.base_url', label: 'External base URL' },
+  { path: 'web.allowed_hosts', label: 'Other host names this is reached on (needed only while open)', type: 'list' },
+  { path: 'web.trusted_proxies', label: 'Reverse proxy addresses whose X-Forwarded-For is trusted', type: 'list' },
+  { path: 'web.session_hours', label: 'Login lasts (hours; 0 = 720 password, 12 SSO)', type: 'number' },
+  { path: 'web.metrics_token', label: 'Bearer token required at /metrics (blank = open)', type: 'password' },
 
   { group: 'Single sign-on (OIDC)' },
   { path: 'web.oidc_enabled', label: 'SSO enabled', type: 'checkbox' },
@@ -1969,14 +2026,50 @@ function renderSettings() {
       : item.type === 'list' ? (value || []).join(', ') : value ?? '';
     const type = item.type === 'number' ? 'number' : isSecret ? 'password' : 'text';
     const placeholder = isSecret && value === SENTINEL ? 'saved — leave blank to keep' : '';
+    const clearBtn = isSecret && value === SENTINEL && !env
+      ? `<button type="button" class="ghost small" data-clear-path="${item.path}">Clear saved value</button>` : '';
     return `<div class="field ${env ? 'pinned' : ''}"><label>${esc(item.label)}</label>
       <input type="${type}" data-path="${item.path}" data-kind="${item.type || 'text'}"
-             value="${esc(shown)}" placeholder="${placeholder}" ${dis}>${lock}</div>`;
+             value="${esc(shown)}" placeholder="${placeholder}" ${dis}>${clearBtn}${lock}</div>`;
   }).join('');
+
+  $$('#settings-form [data-clear-path]').forEach((btn) => btn.addEventListener('click', () => {
+    const input = $(`#settings-form input[data-path="${btn.dataset.clearPath}"]`);
+    input.dataset.clear = '1';
+    input.value = '';
+    input.placeholder = 'will be cleared when you save';
+    btn.hidden = true;
+  }));
+}
+
+/** Drop from `patch` every leaf equal to the saved value, and emptied groups. */
+function pruneUnchanged(patch, saved) {
+  Object.keys(patch).forEach((key) => {
+    const value = patch[key];
+    const was = saved ? saved[key] : undefined;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      pruneUnchanged(value, was);
+      if (!Object.keys(value).length) delete patch[key];
+    } else if (was !== SENTINEL && JSON.stringify(value) === JSON.stringify(was)) {
+      delete patch[key];
+    }
+  });
 }
 
 async function saveConfig(patch) {
-  const body = await api('/config', { method: 'PUT', body: JSON.stringify(patch) });
+  // The revision this page was loaded at: a save made against an older file is
+  // refused instead of overwriting what changed since (A-06).
+  const sent = state.config && state.config.revision ? { ...patch, _revision: state.config.revision } : patch;
+  let body;
+  try {
+    body = await api('/config', { method: 'PUT', body: JSON.stringify(sent) });
+  } catch (err) {
+    if (/changed since this page loaded/.test(err.message)) {
+      await loadConfig();
+      renderSettings();
+    }
+    throw err;
+  }
   state.config = body.config;
   await loadPlugins();
   return body;
@@ -2046,11 +2139,14 @@ $('#save-settings').addEventListener('click', async () => {
       return put(patch, path, el.value.split(',').map((s) => s.trim()).filter(Boolean));
     }
     if (el.dataset.kind === 'password' && el.value === '') {
-      // Blank means "leave it alone", not "clear it".
-      return dig(state.config, path) === SENTINEL ? put(patch, path, SENTINEL) : undefined;
+      // Blank means "leave it alone"; only the Clear button sends an empty value.
+      return el.dataset.clear ? put(patch, path, '') : undefined;
     }
     return put(patch, path, el.value);
   });
+  // Only what actually changed goes out, so a stale tab cannot overwrite
+  // settings it never touched.
+  pruneUnchanged(patch, state.config);
 
   if (emptied.length) {
     toast(`Not saved: enter a number for ${emptied.join(', ')}`, 'bad');

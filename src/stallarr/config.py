@@ -11,6 +11,7 @@ can show those fields as read-only instead of pretending the edit took.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -21,8 +22,9 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .models import DEFAULT_LADDER
 
@@ -70,7 +72,6 @@ class RuleConfig(BaseModel):
     #: Torrents whose last announce is older than this are "not announcing".
     announce_timeout_minutes: int = Field(60, ge=1)
     #: Warn when seed time is within this fraction of the tracker's requirement.
-    hnr_margin: float = Field(0.15, ge=0, le=1)
     #: Only inspect these categories (empty = all).
     only_categories: list[str] = Field(default_factory=list)
     ignore_categories: list[str] = Field(default_factory=list)
@@ -88,6 +89,12 @@ class RuleConfig(BaseModel):
     #: limiter; this one stops the first scan after a restart from looking up
     #: every escalated torrent at once.
     recheck_escalated_max_per_scan: int = Field(5, ge=0)
+    #: A sick torrent is asked about at most once in this many minutes; in
+    #: between, the stored answer stands. 0 asks on every scan.
+    enrich_ttl_minutes: int = Field(60, ge=0, le=10080)
+    #: Ceiling on tracker lookups per tracker per scan, the rest waiting for a
+    #: later scan, least recently asked first. 0 means no ceiling.
+    enrich_max_per_tracker_per_scan: int = Field(20, ge=0, le=1000)
     #: Treat any paused torrent as a fault. Off by default so stallarr does not
     #: fight you over torrents you paused on purpose; it always acts on pauses
     #: it caused itself.
@@ -112,7 +119,7 @@ class RecoveryConfig(BaseModel):
     cooldown_minutes: dict[str, int] = Field(
         default_factory=lambda: {
             "resume": 10,
-            "reannounce": 15,
+            "reannounce": 30,
             "refresh_announce": 120,
             "recheck": 360,
             "toggle": 60,
@@ -157,7 +164,7 @@ class RecoveryConfig(BaseModel):
     #: that makes a re-add free when the data is still on disk.
     redownload_use_auto_tmm: bool = True
     #: Tag applied to re-added torrents, so they are obvious in the client.
-    redownload_tag: str = "stallarr:redownloaded"
+    redownload_tag: str = "stallarr-redownloaded"
 
     #: Delete torrents the tracker has itself deleted. Off by default: it is the
     #: only irreversible thing stallarr does.
@@ -330,6 +337,9 @@ class ProwlarrConfig(BaseModel):
     enabled: bool = False
     url: str = ""
     api_key: str = ""
+    #: Tracker ids the user removed. A sync skips them, or the next run would
+    #: bring back a tracker that was deleted on purpose (A-02).
+    excluded: list[str] = Field(default_factory=list)
     #: Re-import at startup, on every config save, and every
     #: `sync_interval_minutes`, so new trackers and rotated keys land without a
     #: click. Overwrites API keys and URLs with Prowlarr's; never touches
@@ -346,6 +356,30 @@ MIN_PROWLARR_SYNC_MINUTES = 15
 
 
 class NotifyConfig(BaseModel):
+    @model_validator(mode="after")
+    def _split_ntfy_topic(self) -> NotifyConfig:
+        """A full topic URL pasted into the server field becomes server + topic.
+
+        Otherwise the JSON publish goes to the topic path itself and ntfy
+        answers with an error page. A path is only treated as a topic when no
+        topic is set, or when it ends in the topic already given; a self-hosted
+        server under a sub-path with a topic of its own is left alone.
+        """
+        parts = urlsplit(self.ntfy_url.strip())
+        path = parts.path.rstrip("/")
+        if not path:
+            return self
+        head, _, last = path.rpartition("/")
+        if not self.ntfy_topic and last:
+            self.ntfy_topic = last
+            path = head
+        elif last == self.ntfy_topic:
+            path = head
+        else:
+            return self
+        self.ntfy_url = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        return self
+
     discord_webhook_url: str = ""
     discord_enabled: bool = False
     telegram_bot_token: str = ""
@@ -378,7 +412,23 @@ class WebConfig(BaseModel):
     #: Blank disables password login. With SSO configured that is the normal
     #: state; with neither set, the API is open.
     password: str = ""
+    #: Salted scrypt hash of the password (see `passwords.py`). Written in place
+    #: of `password` the first time a config with a plain one is loaded or
+    #: saved; `password` is then blank on disk. An env-supplied password stays
+    #: in memory only.
+    password_hash: str = ""
     session_secret: str = ""
+    #: How long a login lasts. 0 = the default: 30 days for a password login,
+    #: 12 hours for SSO, whose group membership is only checked at login.
+    session_hours: int = Field(0, ge=0, le=24 * 365)
+    #: Extra host names this instance may be reached on. Only consulted while
+    #: no authentication is configured; see `web/security.py`.
+    allowed_hosts: list[str] = Field(default_factory=list)
+    #: Reverse proxies whose X-Forwarded-For is believed, for the source address
+    #: in the audit log and the login throttle.
+    trusted_proxies: list[str] = Field(default_factory=list)
+    #: Bearer token Prometheus presents at /metrics. Blank = open, as before.
+    metrics_token: str = ""
     #: External URL the dashboard is reached on. Also the default source of the
     #: OIDC redirect URI, so set it before turning SSO on behind a proxy.
     base_url: str = ""
@@ -725,6 +775,12 @@ def load() -> Config:
 
     cfg = _validate_clamping(_apply_env(data))
     dirty = _migrate_ladder(cfg)
+    dirty = hash_web_password(cfg) or dirty
+    if cfg.recovery.redownload_tag == LEGACY_REDOWNLOAD_TAG:
+        # The old default carried the `stallarr:` prefix, which made a user's
+        # pause on a re-downloaded torrent read as stallarr's own.
+        cfg.recovery.redownload_tag = "stallarr-redownloaded"
+        dirty = True
     if not cfg.web.session_secret:
         cfg.web.session_secret = secrets.token_hex(32)
         dirty = True
@@ -736,6 +792,10 @@ def load() -> Config:
 #: Steps added to DEFAULT_LADDER after a given `ladder_version`. Add an entry
 #: here whenever you add a recovery step, or it will be disabled on every
 #: config that already exists.
+#: The re-download tag before E-20. Torrents already carrying it keep it, and
+#: the code ignores it by name.
+LEGACY_REDOWNLOAD_TAG = "stallarr:redownloaded"
+
 _LADDER_ADDITIONS: dict[int, list[str]] = {
     2: ["lift_share_limits"],
 }
@@ -790,9 +850,38 @@ def _pin_to_previous(payload: dict) -> dict:
     return payload
 
 
+def revision() -> str:
+    """A token that changes whenever config.json does.
+
+    The settings form sends it back with a save, and a save made against an
+    older one is refused: a tab left open for a day would otherwise overwrite
+    everything changed since with its stale copy of every field (A-06).
+    """
+    try:
+        return hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def hash_web_password(cfg: Config) -> bool:
+    """Replace a plain web password with its scrypt hash. True if it changed.
+
+    A password that arrives through `STALLARR_WEB_PASSWORD` is left alone: it
+    lives in the environment and must never be copied to the file (E-32).
+    """
+    if not cfg.web.password or "web.password" in env_pinned_paths():
+        return False
+    from .passwords import hash_password
+
+    cfg.web.password_hash = hash_password(cfg.web.password)
+    cfg.web.password = ""
+    return True
+
+
 def save(cfg: Config) -> None:
     if LOAD_ERROR:
         raise ConfigReadOnly(LOAD_ERROR)
+    hash_web_password(cfg)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with _lock:
         payload = json.dumps(_pin_to_previous(cfg.model_dump(mode="json")), indent=2)

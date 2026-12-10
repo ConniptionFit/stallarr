@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import __version__
 from . import config as config_module
 from .logging_setup import setup as setup_logging
 from .service import StallarrService
+from .web import security
 from .web.metrics import render as render_metrics
 from .web.routes import build_router, require_auth
 
@@ -42,7 +45,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="stallarr",
         description="Torrent health monitor and auto-recovery",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
         # Served by hand below instead. FastAPI mounts its built-in docs outside
         # the router, so `docs_url=` here would leave the schema and the "try it
@@ -53,6 +56,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(build_router())
+    security.install(app)
 
     @app.get("/api/openapi.json", include_in_schema=False, dependencies=[Depends(require_auth)])
     async def openapi_schema() -> dict:
@@ -70,12 +74,18 @@ def create_app() -> FastAPI:
             return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/metrics", include_in_schema=False)
-    async def metrics() -> Response:
+    async def metrics(request: Request) -> Response:
         service: StallarrService = app.state.service
         # Checked per request, not at startup: the setting is editable in the
         # UI and a reload must be able to close this endpoint again.
         if not service.cfg.web.metrics_enabled:
             raise HTTPException(status_code=404, detail="metrics are not enabled")
+        token = service.cfg.web.metrics_token
+        if token:
+            supplied = request.headers.get("authorization", "")
+            expected = f"Bearer {token}"
+            if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+                raise HTTPException(status_code=401, detail="metrics token required")
         body = await render_metrics(service)
         return Response(body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -83,7 +93,10 @@ def create_app() -> FastAPI:
     async def health() -> dict:
         service: StallarrService = app.state.service
         return {
-            "status": "ok",
+            # 200 either way: the point is that the server answers while the
+            # network work is still running. "starting" lasts until the first
+            # scan has finished.
+            "status": "ok" if service.ready and service.last_scan.finished_at else "starting",
             "client_connected": bool(service.client_status.get("connected")),
             "last_scan_at": service.last_scan.finished_at,
         }

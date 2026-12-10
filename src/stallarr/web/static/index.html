@@ -43,6 +43,7 @@
       <span class="muted" id="whoami" hidden></span>
       <button id="scan-now" class="primary">Scan now</button>
       <button id="logout" class="ghost" hidden>Log out</button>
+      <button id="logout-all" class="ghost" hidden title="Rotates the signing secret, ending every session">Sign out everywhere</button>
     </div>
   </header>
 
@@ -59,6 +60,10 @@
   </nav>
 
   <div class="glass card danger-card" id="config-error-banner" role="alert" hidden></div>
+  <div class="glass card danger-card" id="open-banner" role="alert" hidden>
+    No password or single sign-on is set. Anyone who can reach this port can read and change everything, including your tracker keys. Set a password under Settings, Web.
+  </div>
+  <div class="glass card" id="connection-banner" role="status" hidden></div>
 
   <main>
     <!-- Dashboard -->

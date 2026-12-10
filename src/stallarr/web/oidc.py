@@ -97,16 +97,30 @@ async def discover(web_cfg) -> dict:
 
     url = urljoin(issuer, ".well-known/openid-configuration")
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        # No redirects: the metadata must come from the issuer's own address,
+        # and a redirect is how it would come from somewhere else.
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             resp = await client.get(url)
     except httpx.HTTPError as exc:
         raise OIDCError(f"could not reach the identity provider: {exc}") from exc
-    if resp.status_code >= 400:
+    if resp.status_code >= 300:
         raise OIDCError(f"identity provider discovery returned HTTP {resp.status_code}")
     try:
         meta = resp.json()
     except ValueError as exc:
         raise OIDCError("identity provider discovery did not return JSON") from exc
+    if not isinstance(meta, dict):
+        raise OIDCError("identity provider discovery did not return a JSON object")
+
+    # OpenID Connect Discovery 1.0, section 4.3: the issuer in the document MUST
+    # be identical to the URL it was fetched from the prefix of. Compared without
+    # a trailing slash, since providers differ on it.
+    advertised = str(meta.get("issuer") or "").rstrip("/")
+    if advertised != issuer.rstrip("/"):
+        raise OIDCError(
+            f"the provider's issuer ({advertised or 'missing'}) does not match the "
+            f"configured issuer ({issuer.rstrip('/')})"
+        )
 
     for required in ("authorization_endpoint", "token_endpoint", "userinfo_endpoint"):
         if not meta.get(required):
@@ -228,13 +242,25 @@ async def _exchange(web_cfg, meta: dict, *, code: str, payload: dict) -> dict:
         # Must be byte-identical to the one sent to the authorization endpoint,
         # so it is replayed from the transaction rather than recomputed.
         "redirect_uri": payload.get("uri", ""),
-        "client_id": web_cfg.oidc_client_id,
-        "client_secret": web_cfg.oidc_client_secret,
         "code_verifier": payload.get("verifier", ""),
     }
+    headers: dict[str, str] = {}
+    # client_secret_basic is the default when a provider says nothing, and some
+    # register clients for it alone. The form-body method is the fallback.
+    methods = meta.get("token_endpoint_auth_methods_supported")
+    methods = methods if isinstance(methods, list) and methods else ["client_secret_basic"]
+    if "client_secret_basic" in methods:
+        # RFC 6749 section 2.3.1: both values are form-urlencoded before joining.
+        from urllib.parse import quote_plus
+
+        raw = f"{quote_plus(web_cfg.oidc_client_id)}:{quote_plus(web_cfg.oidc_client_secret)}"
+        headers["Authorization"] = "Basic " + base64.b64encode(raw.encode()).decode()
+    else:
+        form["client_id"] = web_cfg.oidc_client_id
+        form["client_secret"] = web_cfg.oidc_client_secret
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(meta["token_endpoint"], data=form)
+            resp = await client.post(meta["token_endpoint"], data=form, headers=headers)
     except httpx.HTTPError as exc:
         raise OIDCError(f"could not reach the token endpoint: {exc}") from exc
 
@@ -245,9 +271,12 @@ async def _exchange(web_cfg, meta: dict, *, code: str, payload: dict) -> dict:
         # other way.
         raise OIDCError(f"token exchange failed (HTTP {resp.status_code}): {resp.text[:200]}")
     try:
-        return resp.json()
+        tokens = resp.json()
     except ValueError as exc:
         raise OIDCError("token endpoint did not return JSON") from exc
+    if not isinstance(tokens, dict):
+        raise OIDCError("token endpoint did not return a JSON object")
+    return tokens
 
 
 async def _userinfo(meta: dict, access_token: str) -> Identity:
@@ -264,6 +293,8 @@ async def _userinfo(meta: dict, access_token: str) -> Identity:
         claims = resp.json()
     except ValueError as exc:
         raise OIDCError("userinfo did not return JSON") from exc
+    if not isinstance(claims, dict):
+        raise OIDCError("userinfo did not return a JSON object")
 
     subject = str(claims.get("sub") or "")
     if not subject:

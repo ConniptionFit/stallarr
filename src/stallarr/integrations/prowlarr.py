@@ -350,6 +350,11 @@ def apply(
         if not proposal.supported:
             skipped.append({"tracker_id": proposal.tracker_id, "reason": proposal.detail})
             continue
+        if proposal.tracker_id in cfg.prowlarr.excluded:
+            skipped.append(
+                {"tracker_id": proposal.tracker_id, "reason": "removed by you; not re-imported"}
+            )
+            continue
 
         existing = cfg.trackers.get(proposal.tracker_id)
         tracker = existing.model_copy(deep=True) if existing else TrackerConfig()

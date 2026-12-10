@@ -203,6 +203,7 @@ async def test_discovery_is_cached_then_forgettable(monkeypatch):
 
         def json(self):
             return {
+                "issuer": "https://auth.example.com/application/o/stallarr/",
                 "authorization_endpoint": "https://a/authorize",
                 "token_endpoint": "https://a/token",
                 "userinfo_endpoint": "https://a/userinfo",
@@ -231,3 +232,88 @@ async def test_discovery_is_cached_then_forgettable(monkeypatch):
     oidc.forget_discovery()
     await oidc.discover(cfg)
     assert len(calls) == 2
+
+
+async def test_a_discovery_document_for_another_issuer_is_refused(monkeypatch):
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "issuer": "https://evil.example",
+                "authorization_endpoint": "https://a/authorize",
+                "token_endpoint": "https://a/token",
+                "userinfo_endpoint": "https://a/userinfo",
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def get(self, url):
+            return Resp()
+
+    monkeypatch.setattr(oidc.httpx, "AsyncClient", lambda **_: Client())
+    oidc.forget_discovery()
+
+    with pytest.raises(OIDCError, match="issuer"):
+        await oidc.discover(web())
+
+
+async def test_the_token_request_uses_basic_auth_when_the_provider_allows_it(monkeypatch):
+    seen = {}
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {"access_token": "t"}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def post(self, url, data=None, headers=None):
+            seen.update(data=data, headers=headers)
+            return Resp()
+
+    monkeypatch.setattr(oidc.httpx, "AsyncClient", lambda **_: Client())
+    meta = {"token_endpoint": "https://a/token", "token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+
+    await oidc._exchange(web(), meta, code="c", payload={})
+
+    assert seen["headers"]["Authorization"].startswith("Basic ")
+    assert "client_secret" not in seen["data"]
+
+    meta["token_endpoint_auth_methods_supported"] = ["client_secret_post"]
+    await oidc._exchange(web(), meta, code="c", payload={})
+    assert seen["data"]["client_secret"] == "secret"
+
+
+async def test_a_non_object_token_answer_is_an_oidc_error(monkeypatch):
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return ["not", "an", "object"]
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def post(self, url, data=None, headers=None):
+            return Resp()
+
+    monkeypatch.setattr(oidc.httpx, "AsyncClient", lambda **_: Client())
+
+    with pytest.raises(OIDCError):
+        await oidc._exchange(web(), {"token_endpoint": "https://a/token"}, code="c", payload={})

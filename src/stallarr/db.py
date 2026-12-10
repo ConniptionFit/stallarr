@@ -177,6 +177,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # are not re-asked every scan, so without this the verdict would vanish on
     # the next scan and the soak would restart (E-02).
     ("tracker_checks", "gone_since", "INTEGER"),
+    # When we last *asked*, answered or not (E-21): the re-check queue rotates on it.
+    ("tracker_checks", "tried_at", "INTEGER"),
     # Library totals, so the trend can show upload earned per day rather than
     # only counts of problems.
     ("scan_snapshots", "uploaded", "INTEGER NOT NULL DEFAULT 0"),
@@ -312,6 +314,19 @@ async def record_attempt(infohash: str, ailment: str, action: str) -> None:
     await asyncio.to_thread(_record_attempt_sync, infohash, ailment, action)
 
 
+def _escalated_sync() -> set[str]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT DISTINCT infohash FROM attempts WHERE action = 'escalate'")
+        return {r[0] for r in rows}
+
+
+async def escalated_hashes() -> set[str]:
+    """Torrents stallarr has given up on. The client tag only mirrors this: a tag
+    is lost when tagging is off or someone removes it, and a torrent forgotten
+    that way would be looked up and escalated again on every scan."""
+    return await asyncio.to_thread(_escalated_sync)
+
+
 async def clear_attempts(infohash: str, ailment: str | None = None) -> None:
     """Called when a torrent recovers, so the ladder starts fresh next time."""
     if ailment:
@@ -377,7 +392,7 @@ async def get_history(
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     params.append(limit)
     return await asyncio.to_thread(
-        _rows, f"SELECT * FROM history {clause} ORDER BY ts DESC LIMIT ?", tuple(params)
+        _rows, f"SELECT * FROM history {clause} ORDER BY ts DESC, id DESC LIMIT ?", tuple(params)
     )
 
 
@@ -463,6 +478,15 @@ async def repair_stats(days: int = 7) -> dict[str, Any]:
 async def prune_history(retention_days: int) -> None:
     cutoff = int(time.time()) - retention_days * 86400
     await asyncio.to_thread(_exec, "DELETE FROM history WHERE ts < ?", (cutoff,))
+    # Neither table was ever pruned. Dedupe stamps only matter inside the dedupe
+    # window, and an attempt row not touched for the whole retention period
+    # belongs to a torrent that is long gone or long healthy.
+    await asyncio.to_thread(_exec, "DELETE FROM notified WHERE last_at < ?", (cutoff,))
+    await asyncio.to_thread(
+        _exec,
+        "DELETE FROM attempts WHERE last_at < ? AND action != 'escalate'",
+        (cutoff,),
+    )
 
 
 # --- tracker verification -----------------------------------------------------
@@ -508,6 +532,31 @@ async def clear_gone(infohash: str) -> None:
     )
 
 
+async def mark_tried(infohash: str) -> None:
+    """Record that the tracker was asked about this torrent, whatever it said.
+
+    Separate from `mark_verified` on purpose. Only an answer may count as
+    "checked recently", but ordering the re-check queue by answers alone leaves
+    a torrent that never answers at the head of it forever, spending the whole
+    per-scan budget on itself.
+    """
+    now = int(time.time())
+    await asyncio.to_thread(
+        _exec,
+        "INSERT INTO tracker_checks (infohash, checked_at, tried_at) VALUES (?, 0, ?) "
+        "ON CONFLICT(infohash) DO UPDATE SET tried_at = excluded.tried_at",
+        (infohash, now),
+    )
+
+
+async def tried_map() -> dict[str, int]:
+    """infohash -> when the tracker was last asked, answered or not."""
+    rows = await asyncio.to_thread(
+        _rows, "SELECT infohash, tried_at FROM tracker_checks WHERE tried_at IS NOT NULL", ()
+    )
+    return {r["infohash"]: r["tried_at"] for r in rows}
+
+
 async def verified_map() -> dict[str, int]:
     """infohash -> when the tracker last answered about it.
 
@@ -522,7 +571,9 @@ async def prune_tracker_checks(retention_days: int) -> None:
     """Forget stale check times. These belong to torrents no longer in the
     client; the cost of being wrong is one extra lookup."""
     cutoff = int(time.time()) - retention_days * 86400
-    await asyncio.to_thread(_exec, "DELETE FROM tracker_checks WHERE checked_at < ?", (cutoff,))
+    await asyncio.to_thread(_exec, "DELETE FROM tracker_checks WHERE checked_at < ? AND COALESCE(tried_at, 0) < ?",
+        (cutoff, cutoff),
+    )
 
 
 # --- condemned torrents -------------------------------------------------------
@@ -812,18 +863,34 @@ async def note_seeding_intervention(tracker: str, key: str, action: str) -> None
 
 
 #: Columns the per-tracker aggregate produces, summed for the totals.
-_METRIC_COLUMNS = ("outstanding", "working", "seen", "cleared", "averted", "self_cleared")
+_METRIC_COLUMNS = (
+    "outstanding",
+    "working",
+    "stale",
+    "seen",
+    "cleared",
+    "averted",
+    "self_cleared",
+)
+
+#: An open obligation a tracker has not listed for this long belongs to a site
+#: that stopped answering (removed, disabled, cookie gone). `last_seen` only
+#: moves when the tracker answers, so this cannot catch a debt that is merely
+#: being repaired. Shown apart from live debts instead of counted as one.
+STALE_OBLIGATION_DAYS = 7
 
 
 def _seeding_metrics_sync(days: int) -> dict[str, Any]:
     cutoff = int(time.time()) - days * 86400
+    stale_cutoff = int(time.time()) - STALE_OBLIGATION_DAYS * 86400
     with _connect() as conn:
         by_tracker = [
             dict(r)
             for r in conn.execute(
                 """SELECT tracker,
-                          SUM(cleared_at = 0)                                  AS outstanding,
-                          SUM(cleared_at = 0 AND actions > 0)                  AS working,
+                          SUM(cleared_at = 0 AND last_seen >= ?)               AS outstanding,
+                          SUM(cleared_at = 0 AND last_seen >= ? AND actions > 0) AS working,
+                          SUM(cleared_at = 0 AND last_seen < ?)                AS stale,
                           SUM(last_seen >= ?)                                  AS seen,
                           SUM(cleared_at > 0 AND cleared_at >= ?)              AS cleared,
                           SUM(cleared_at > 0 AND cleared_at >= ? AND actions > 0) AS averted,
@@ -831,7 +898,7 @@ def _seeding_metrics_sync(days: int) -> dict[str, Any]:
                      FROM seeding_obligations
                     GROUP BY tracker
                     ORDER BY tracker""",
-                (cutoff, cutoff, cutoff, cutoff),
+                (stale_cutoff, stale_cutoff, stale_cutoff, cutoff, cutoff, cutoff, cutoff),
             ).fetchall()
         ]
         recent = [
@@ -887,6 +954,27 @@ def _should_notify_sync(key: str, window_seconds: int) -> bool:
         )
         conn.commit()
     return True
+
+
+def _notified_recently_sync(key: str, window_seconds: int) -> bool:
+    with _connect() as conn:
+        row = conn.execute("SELECT last_at FROM notified WHERE key = ?", (key,)).fetchone()
+    return bool(row) and int(time.time()) - row["last_at"] < window_seconds
+
+
+async def notified_recently(key: str, window_seconds: int) -> bool:
+    """Read-only dedupe check. Pair with `stamp_notified` once a send succeeded:
+    stamping before sending turned one failed delivery into a silenced alert."""
+    return await asyncio.to_thread(_notified_recently_sync, key, window_seconds)
+
+
+async def stamp_notified(key: str) -> None:
+    await asyncio.to_thread(
+        _exec,
+        "INSERT INTO notified (key, last_at) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET last_at = excluded.last_at",
+        (key, int(time.time())),
+    )
 
 
 async def should_notify(key: str, window_seconds: int) -> bool:

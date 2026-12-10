@@ -14,25 +14,31 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import secrets
 import time
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
 
 from .. import config as config_module
-from .. import db
+from .. import db, passwords
 from ..config import Config
 from ..logging_setup import recent_logs
 from ..models import DEFAULT_LADDER, ActionKind, Ailment
 from ..service import StallarrService
 from ..trackers import registry
-from . import oidc
+from ..utils import SECRET_FIELD_MARKERS
+from . import oidc, security
 
 log = logging.getLogger(__name__)
 
 COOKIE_NAME = "stallarr_session"
 SESSION_TTL = 30 * 86400
+#: Single sign-on checks group membership at login only, so its sessions are shorter.
+SSO_SESSION_TTL = 12 * 3600
 #: Subject recorded for a password login, which has no identity behind it.
 LOCAL_SUBJECT = "local"
 
@@ -41,6 +47,14 @@ def _service(request: Request) -> StallarrService:
     service = getattr(request.app.state, "service", None)
     if service is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "service is still starting")
+    # Sign-in needs only the config, so it works while the client and trackers
+    # are still being connected.
+    if not getattr(service, "ready", True) and not request.url.path.startswith("/api/auth"):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "stallarr is still connecting to qBittorrent and your trackers; try again shortly",
+            headers={"Retry-After": "5"},
+        )
     return service
 
 
@@ -54,7 +68,10 @@ def _session_key(web_cfg) -> str:
     reason: revoking the application in the IdP should end the sessions it
     issued, and without this it would not.
     """
-    material = f"{web_cfg.session_secret}:{web_cfg.password}:{web_cfg.oidc_client_secret}".encode()
+    # The hash, not the password: the key must not change when a plain password
+    # is replaced by its hash at load, and it still changes when it is reset.
+    credential = web_cfg.password_hash or web_cfg.password
+    material = f"{web_cfg.session_secret}:{credential}:{web_cfg.oidc_client_secret}".encode()
     return hashlib.sha256(material).hexdigest()
 
 
@@ -100,7 +117,7 @@ def _session_subject(secret: str, token: str) -> str | None:
 
 def auth_required(web_cfg) -> bool:
     """Whether anything guards this instance at all."""
-    return bool(web_cfg.password) or oidc.configured(web_cfg)
+    return bool(web_cfg.password or web_cfg.password_hash) or oidc.configured(web_cfg)
 
 
 def _authenticated(request: Request, web_cfg) -> str | None:
@@ -115,12 +132,19 @@ def require_auth(request: Request) -> None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "authentication required")
 
 
+def _session_ttl(web_cfg, subject: str) -> int:
+    if web_cfg.session_hours:
+        return web_cfg.session_hours * 3600
+    return SESSION_TTL if subject == LOCAL_SUBJECT else SSO_SESSION_TTL
+
+
 def _issue_session(response: Response, request: Request, web_cfg, subject: str) -> None:
-    expires = int(time.time()) + SESSION_TTL
+    ttl = _session_ttl(web_cfg, subject)
+    expires = int(time.time()) + ttl
     response.set_cookie(
         COOKIE_NAME,
         _sign(_session_key(web_cfg), expires, subject),
-        max_age=SESSION_TTL,
+        max_age=ttl,
         httponly=True,
         samesite="lax",
         # Only when the request actually arrived over TLS: setting Secure on a
@@ -128,6 +152,16 @@ def _issue_session(response: Response, request: Request, web_cfg, subject: str) 
         # proxy header, since TLS usually terminates upstream.
         secure=_is_https(request),
     )
+
+
+def _password_matches(web_cfg, supplied: str) -> bool:
+    """Compare as UTF-8 bytes: `hmac.compare_digest` raises on non-ASCII `str`.
+
+    A password from the environment is plain and wins; otherwise the stored hash.
+    """
+    if web_cfg.password:
+        return hmac.compare_digest(supplied.encode("utf-8"), web_cfg.password.encode("utf-8"))
+    return passwords.verify_password(supplied, web_cfg.password_hash)
 
 
 def build_router() -> APIRouter:
@@ -146,7 +180,7 @@ def build_router() -> APIRouter:
             "auth_required": required,
             "authenticated": not required or subject is not None,
             "user": subject,
-            "password_login": bool(web_cfg.password),
+            "password_login": bool(web_cfg.password or web_cfg.password_hash),
             "sso": {
                 "enabled": oidc.configured(web_cfg),
                 "name": web_cfg.oidc_display_name or "Single sign-on",
@@ -156,7 +190,7 @@ def build_router() -> APIRouter:
                 "auto_redirect": bool(
                     web_cfg.oidc_auto_redirect
                     and oidc.configured(web_cfg)
-                    and not web_cfg.password
+                    and not (web_cfg.password or web_cfg.password_hash)
                 ),
             },
         }
@@ -164,17 +198,44 @@ def build_router() -> APIRouter:
     @router.post("/auth/login")
     async def login(request: Request, response: Response, payload: dict = Body(...)) -> dict:
         service = _service(request)
-        expected = service.cfg.web.password
-        if not expected:
+        web_cfg = service.cfg.web
+        if not (web_cfg.password or web_cfg.password_hash):
             return {"ok": True, "detail": "password login is disabled"}
 
+        source = security.client_address(request, web_cfg)
+        wait = security.throttle.retry_after(source)
+        if wait:
+            log.warning("login refused for %s: too many failures, %ss left", source, wait)
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "too many failed logins; try again later",
+                headers={"Retry-After": str(wait)},
+            )
+
         supplied = str(payload.get("password", ""))
-        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
-            # Slow brute force down without holding a worker for long.
+        if not _password_matches(web_cfg, supplied):
+            security.throttle.failed(source)
+            log.warning("failed login from %s", source)
+            # Per-source throttling is above; this keeps a single guess slow.
             await asyncio.sleep(1.0)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "incorrect password")
 
-        _issue_session(response, request, service.cfg.web, LOCAL_SUBJECT)
+        security.throttle.succeeded(source)
+        log.info("login from %s", source)
+        _issue_session(response, request, web_cfg, LOCAL_SUBJECT)
+        return {"ok": True}
+
+    @router.post("/auth/logout-all", dependencies=guarded)
+    async def logout_all(request: Request, response: Response) -> dict:
+        """Sign every browser out, this one included, by changing the signing secret."""
+        service = _service(request)
+        async with _config_lock:
+            service.cfg.web.session_secret = secrets.token_hex(32)
+            try:
+                config_module.save(service.cfg)
+            except config_module.ConfigReadOnly as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        response.delete_cookie(COOKIE_NAME)
         return {"ok": True}
 
     @router.post("/auth/logout")
@@ -257,23 +318,42 @@ def build_router() -> APIRouter:
         from ..clients.base import ClientError
 
         try:
-            torrents = await service.client.list_torrents()
+            torrents = await service.torrent_view()
         except ClientError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
         ignored = await db.ignored_hashes()
+        # What the last scan decided, tracker lookups and seeding requirements
+        # included, so this tab agrees with the Dashboard. Only a torrent added
+        # since then is diagnosed locally here.
+        by_hash = {d.torrent.infohash: d for d in service.last_diagnoses}
         rows = []
         for torrent in torrents:
             skip_reason = should_skip(torrent, service.cfg.rules, ignored)
-            plugin = service.router.for_hosts(torrent.tracker_hosts)
-            diagnosis = diagnose_local(torrent, service.cfg.rules, plugin)
+            if torrent.infohash in by_hash:
+                diagnosis = by_hash[torrent.infohash]
+                diagnosis.torrent = torrent
+            elif torrent.infohash in service.last_scanned:
+                from ..models import Diagnosis
+
+                healthy_plugin = service.router.for_hosts(torrent.tracker_hosts)
+                diagnosis = Diagnosis(
+                    torrent=torrent, tracker_id=healthy_plugin.id if healthy_plugin else None
+                )
+            else:
+                plugin = service.router.for_hosts(torrent.tracker_hosts)
+                diagnosis = diagnose_local(torrent, service.cfg.rules, plugin)
             if only_issues and diagnosis.healthy:
                 continue
             row = _diagnosis_json(diagnosis)
             row["skipped"] = skip_reason
             row["healthy"] = diagnosis.healthy
             rows.append(row)
-        return {"torrents": rows, "count": len(rows)}
+        return {
+            "torrents": rows,
+            "count": len(rows),
+            "as_of": service.last_scan.finished_at,
+        }
 
     @router.get("/history", dependencies=guarded)
     async def get_history(
@@ -406,17 +486,44 @@ def build_router() -> APIRouter:
     @router.get("/config", dependencies=guarded)
     async def get_config(request: Request) -> dict:
         cfg = _service(request).cfg
-        return _redact_config(cfg)
+        return {**_redact_config(cfg), "revision": config_module.revision()}
 
     @router.put("/config", dependencies=guarded)
     async def put_config(request: Request, payload: dict = Body(...)) -> dict:
         service = _service(request)
+        payload = dict(payload)
+        sent_revision = payload.pop("_revision", None)
         async with _config_lock:
-            merged = _merge(service.cfg.model_dump(mode="json"), payload)
+            if sent_revision and sent_revision != config_module.revision():
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "the settings changed since this page loaded; reload the page and apply your edit again",
+                )
+            current = service.cfg.model_dump(mode="json")
+            merged = _merge(current, payload)
+            if isinstance(payload.get("web"), dict) and payload["web"].get("password") == "":
+                # Blanking the box is how password login is switched off; the
+                # stored hash has to go with it or the instance stays locked.
+                merged.setdefault("web", {})["password_hash"] = ""
+            moved = _secrets_left_behind(current, merged, payload)
+            if moved:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    "re-enter the credential to change the address: " + "; ".join(moved),
+                )
             try:
                 new_cfg = Config.model_validate(merged)
+            except ValidationError as exc:
+                # Paths and messages only. pydantic's own text quotes the value
+                # that failed, which can be a secret typed into the wrong box.
+                detail = "; ".join(
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                )
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {detail}") from exc
             except Exception as exc:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {exc}") from exc
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, f"invalid config ({type(exc).__name__})"
+                ) from exc
 
             problems = config_module.url_problems(new_cfg)
             if problems:
@@ -426,15 +533,40 @@ def build_router() -> APIRouter:
                 config_module.save(new_cfg)
             except config_module.ConfigReadOnly as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-            await service.reload()
+            # Applied once the running scan ends; the file is already saved.
+            service.request_reload()
         # An env-pinned field is reapplied by load(), so a save that touched one
         # silently did nothing. Say so instead of reporting a clean success.
         ignored = _pinned_in_payload(payload)
         return {
             "ok": True,
-            "config": _redact_config(service.cfg),
+            # What was saved, with env overrides applied, not the running copy,
+            # which only catches up when the current scan ends.
+            "config": {**_redact_config(config_module.load()), "revision": config_module.revision()},
             "ignored": ignored,
         }
+
+    @router.delete("/trackers/{tracker_id}", dependencies=guarded)
+    async def remove_tracker(request: Request, tracker_id: str) -> dict:
+        """Delete a tracker's saved settings.
+
+        One that Prowlarr supplied is also put on its exclude list, or the next
+        sync would import it again.
+        """
+        service = _service(request)
+        async with _config_lock:
+            cfg = service.cfg.model_copy(deep=True)
+            tracker = cfg.trackers.pop(tracker_id, None)
+            if tracker is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "no such tracker is configured")
+            if tracker.source == "prowlarr" and tracker_id not in cfg.prowlarr.excluded:
+                cfg.prowlarr.excluded.append(tracker_id)
+            try:
+                config_module.save(cfg)
+            except config_module.ConfigReadOnly as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            service.request_reload(sync_prowlarr=False)
+        return {"ok": True, "excluded": tracker_id in cfg.prowlarr.excluded}
 
     @router.get("/plugins", dependencies=guarded)
     async def plugins(request: Request) -> dict:
@@ -585,6 +717,13 @@ def _prowlarr_cfg(cfg: Config, payload: dict) -> config_module.ProwlarrConfig:
     url = str(payload.get("url") or "").strip() or cfg.prowlarr.url
     api_key = str(payload.get("api_key") or "").strip()
     if not api_key or api_key == "__SET__":
+        # The saved key goes only to the saved address. Otherwise this endpoint
+        # sends it wherever the request says (P-04).
+        if _origin(url) != _origin(cfg.prowlarr.url):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "enter the API key to test a different Prowlarr address",
+            )
         api_key = cfg.prowlarr.api_key
     return config_module.ProwlarrConfig(
         enabled=True,
@@ -598,35 +737,40 @@ def _prowlarr_cfg(cfg: Config, payload: dict) -> config_module.ProwlarrConfig:
 #: Substrings that mark a config value as a secret. Matched anywhere in the key,
 #: so "token" also covers telegram_bot_token and ntfy_token. Any new secret field
 #: MUST match one of these or `_redact_config` will hand it to the browser.
-_SECRET_FIELDS = (
-    "password",
-    "api_key",
-    "passkey",
-    "rsskey",
-    "cookie",
-    # Covers session_secret and oidc_client_secret alike. Deliberately the bare
-    # word: the specific-name version of this list is what let ntfy_token
-    # through, and a client secret reaching the browser is worse.
-    "secret",
-    "token",
-    "webhook_url",
-)
+_SECRET_FIELDS = SECRET_FIELD_MARKERS
 
 
 def _redact_config(cfg: Config) -> dict[str, Any]:
     """Replace secrets with a sentinel so the UI can show 'set' without leaking."""
     data = json.loads(cfg.model_dump_json())
-    return _walk_redact(data)
+    out = _walk_redact(data)
+    # On a public ntfy server the topic name is the only secret there is.
+    if cfg.notify.ntfy_topic and not cfg.notify.ntfy_token:
+        out["notify"]["ntfy_topic"] = "__SET__"
+    # The hash replaced the plain password on disk; the form still shows "set".
+    if cfg.web.password_hash and not cfg.web.password:
+        out["web"]["password"] = "__SET__"
+    return out
 
 
-def _walk_redact(node: Any) -> Any:
+_USERINFO = re.compile(r"^[a-z][a-z0-9+.-]*://[^/?#\s]*@", re.IGNORECASE)
+
+
+def _walk_redact(node: Any, in_options: bool = False) -> Any:
     if isinstance(node, dict):
         out = {}
         for key, value in node.items():
-            if any(marker in key for marker in _SECRET_FIELDS) and isinstance(value, str) and value:
+            if isinstance(value, str) and value and (
+                # Tracker `options` is free-form and carries credentials such as
+                # rsskey and pasted templates; no name list can cover it (S-07).
+                in_options
+                or any(marker in key for marker in _SECRET_FIELDS)
+                # https://user:pass@host puts a credential in an address field.
+                or _USERINFO.match(value)
+            ):
                 out[key] = "__SET__"
             else:
-                out[key] = _walk_redact(value)
+                out[key] = _walk_redact(value, in_options or key == "options")
         return out
     if isinstance(node, list):
         return [_walk_redact(item) for item in node]
@@ -652,6 +796,64 @@ def _pinned_in_payload(payload: dict) -> list[dict[str, str]]:
 
     walk(payload, "")
     return present
+
+
+def _origin(url: Any) -> tuple[str, str, int | None]:
+    """Scheme, host and port of an address, for "did this point somewhere else?"."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url or "").strip())
+        return (parts.scheme.lower(), (parts.hostname or "").lower(), parts.port)
+    except ValueError:
+        return ("?", str(url), None)
+
+
+#: Each address and the credentials that must be typed again when it changes.
+#: A saved secret is sent to whatever its address says, so letting the address
+#: move while the secret rides along lets anyone who can save settings collect
+#: it without ever reading it (S-03).
+_SECRET_PAIRS: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
+    (("qbittorrent",), "url", ("password",)),
+    (("prowlarr",), "url", ("api_key",)),
+    (("notify",), "ntfy_url", ("ntfy_token", "ntfy_password")),
+    (("web",), "oidc_issuer", ("oidc_client_secret",)),
+)
+_TRACKER_SECRETS = ("api_key", "passkey", "rsskey", "cookie", "cookie_uid", "cookie_pass")
+
+
+def _dig(node: Any, path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node
+
+
+def _secrets_left_behind(current: dict, merged: dict, payload: dict) -> list[str]:
+    """Credentials that would now be sent to a different address than they were
+    saved for, because the browser did not send a new value for them."""
+    pairs = list(_SECRET_PAIRS)
+    for tracker_id in (merged.get("trackers") or {}):
+        pairs.append((("trackers", tracker_id), "url", _TRACKER_SECRETS))
+
+    problems: list[str] = []
+    for path, url_key, secrets_ in pairs:
+        before, after = _dig(current, path), _dig(merged, path)
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            continue
+        if _origin(before.get(url_key)) == _origin(after.get(url_key)):
+            continue
+        sent = _dig(payload, path) or {}
+        for secret in secrets_:
+            kept = after.get(secret)
+            if not kept or kept != before.get(secret):
+                continue
+            supplied = sent.get(secret) if isinstance(sent, dict) else None
+            if supplied not in (None, "", "__SET__"):
+                continue  # typed again, even if it happens to be the same
+            problems.append(f"{'.'.join(path)}.{url_key} with {secret}")
+    return problems
 
 
 def _merge(base: dict, incoming: dict) -> dict:

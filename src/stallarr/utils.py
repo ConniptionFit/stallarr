@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import re
+import unicodedata
 from typing import Any
 
 
@@ -146,8 +148,14 @@ def normalise_release(name: str) -> str:
     own listing against our client — never to decide two torrents are the same
     content, which needs an infohash.
     """
-    stem = re.sub(r"\.(torrent|mkv|mp4|avi|flac|mp3|iso)$", "", name.strip(), flags=re.IGNORECASE)
-    return re.sub(r"[^a-z0-9]", "", stem.lower())
+    stem = re.sub(
+        r"\.(torrent|mkv|mp4|avi|flac|mp3|iso)$", "", html.unescape(name).strip(), flags=re.IGNORECASE
+    )
+    # NFKD + casefold, keeping letters and digits of any script. Dropping every
+    # non-ASCII character made two names that differ only in, say, Cyrillic
+    # collide on one key. ASCII-only names normalise exactly as before.
+    folded = unicodedata.normalize("NFKD", stem).casefold()
+    return "".join(ch for ch in folded if ch.isalnum() and not unicodedata.combining(ch))
 
 
 def truncate(text: str, limit: int = 90) -> str:
@@ -162,7 +170,8 @@ def truncate(text: str, limit: int = 90) -> str:
 
 #: `?passkey=…`, `&rsskey=…`, `?auth=…` and friends.
 _SECRET_PARAM = re.compile(
-    r"\b(passkey|torrent_pass|api_?key|api_token|rsskey|auth|token|session)=[^&\s\"']+",
+    r"(?<![A-Za-z0-9_])(passkey|torrent_pass|api_?key|api_token|rsskey|authkey|auth|token|session"
+    r"|pid|key|secret|password|pass)=[^&\s\"']+",
     re.IGNORECASE,
 )
 
@@ -184,7 +193,70 @@ _DISCORD_WEBHOOK = re.compile(r"(/api/webhooks/\d+)/[A-Za-z0-9_-]+", re.IGNORECA
 #: The trailing lookahead is "no more alphanumerics", not "a URL delimiter":
 #: these strings are usually embedded in a sentence, so the key is just as often
 #: followed by a space or a full stop as by a slash.
-_KEYLIKE_SEGMENT = re.compile(r"(?<=/)[A-Za-z0-9]{20,64}(?![A-Za-z0-9])")
+_KEYLIKE_SEGMENT = re.compile(r"(?<=/)[A-Za-z0-9]{20,}(?![A-Za-z0-9])")
+
+#: Keys in UUID or base64url style: dashes and underscores break the rule above.
+#: The base64url form must mix upper case, lower case and digits, which a
+#: lower-case torrent slug never does.
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_BASE64URL = re.compile(
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*\d)"
+    r"(?=[A-Za-z0-9_-]*[_-])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])"
+)
+
+#: Substrings that mark a config value as a secret. Matched anywhere in the key,
+#: so "token" also covers telegram_bot_token and ntfy_token. Any new secret field
+#: MUST match one of these or the config API will hand it to the browser.
+SECRET_FIELD_MARKERS = (
+    "password",
+    "api_key",
+    "passkey",
+    "rsskey",
+    "cookie",
+    # Covers session_secret and oidc_client_secret alike. Deliberately the bare
+    # word: the specific-name version of this list is what let ntfy_token
+    # through, and a client secret reaching the browser is worse.
+    "secret",
+    "token",
+    "webhook_url",
+)
+
+_SECRET_VALUES: tuple[str, ...] = ()
+_MIN_SECRET_LENGTH = 8
+
+
+def register_secrets(config_dump: dict) -> None:
+    """Remember the literal value of every configured secret.
+
+    Pattern redaction guesses at shapes; this does not guess. A value that is
+    configured as a secret is removed from any log line, history row or alert
+    that contains it, whatever it looks like. Short values are skipped: replacing
+    a four-letter password would mangle ordinary words.
+    """
+    found: set[str] = set()
+
+    def walk(node, secret_context: bool) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                marked = secret_context or key == "options" or any(
+                    marker in key for marker in SECRET_FIELD_MARKERS
+                )
+                walk(value, marked)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, secret_context)
+        elif (
+            isinstance(node, str)
+            and secret_context
+            and len(node) >= _MIN_SECRET_LENGTH
+            and node != "__SET__"
+        ):
+            found.add(node)
+
+    walk(config_dump, False)
+    global _SECRET_VALUES
+    # Longest first, so a secret containing another is removed whole.
+    _SECRET_VALUES = tuple(sorted(found, key=len, reverse=True))
 
 #: UNIT3D download links are `/torrent/download/<id>.<rsskey>`.
 _KEYLIKE_SUFFIX = re.compile(r"(?<=\.)[A-Za-z0-9]{20,64}(?![A-Za-z0-9])")
@@ -199,6 +271,10 @@ def redact_secrets(text: str) -> str:
     """
     if not text:
         return text
+    for value in _SECRET_VALUES:
+        text = text.replace(value, "***")
+    text = _UUID.sub("***", text)
+    text = _BASE64URL.sub("***", text)
     text = _SECRET_PARAM.sub(lambda m: f"{m.group(1)}=***", text)
     text = _USERINFO.sub("***:***", text)
     text = _TELEGRAM_TOKEN.sub("/bot***", text)

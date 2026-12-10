@@ -17,6 +17,9 @@ from ..utils import infohash_from_torrent, redact_secrets
 
 log = logging.getLogger(__name__)
 
+#: Strong references to fire-and-forget tasks, which the loop only holds weakly.
+_background: set[asyncio.Task] = set()
+
 
 async def resume(client: TorrentClient, torrent: Torrent, **_) -> ActionResult:
     await client.resume(torrent.infohash)
@@ -35,29 +38,43 @@ async def refresh_announce(
     if plugin is None or not plugin.can(Capability.ANNOUNCE_URL):
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, "tracker cannot supply announce URLs")
 
-    current_entry = next(
-        (e for e in torrent.real_trackers if plugin.matches_host(e.host)),
-        torrent.primary_tracker,
-    )
-    current_url = current_entry.url if current_entry else None
+    # Every entry for this site, not just the first: a torrent that lists
+    # several of its announce URLs would otherwise keep the stale ones. An entry
+    # for a *different* site is never touched; with no match we add a tracker.
+    entries = [e for e in torrent.real_trackers if plugin.matches_host(e.host)]
+    present = {e.url for e in entries}
+    changes: list[str] = []
 
     try:
-        fresh = await plugin.announce_url(torrent.infohash, current_url)
+        if not entries:
+            fresh = await plugin.announce_url(torrent.infohash, None)
+            if not fresh:
+                return ActionResult(
+                    ActionKind.REFRESH_ANNOUNCE, False, "announce URL already correct"
+                )
+            await client.add_tracker(torrent.infohash, fresh)
+            changes.append(f"added announce URL {_redact(fresh)}")
+        for entry in entries:
+            fresh = await plugin.announce_url(torrent.infohash, entry.url)
+            if not fresh or fresh == entry.url:
+                continue
+            if fresh in present:
+                # The right URL is already listed; renaming onto it would be
+                # refused, and the stale entry is the redundant one.
+                await client.remove_trackers(torrent.infohash, [entry.url])
+                changes.append(f"removed stale announce URL {_redact(entry.url)}")
+            else:
+                await client.replace_tracker(torrent.infohash, entry.url, fresh)
+                present.add(fresh)
+                changes.append(f"rewrote announce URL to {_redact(fresh)}")
     except TrackerError as exc:
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, str(exc))
 
-    if not fresh:
+    if not changes:
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, "announce URL already correct")
 
-    if current_url:
-        await client.replace_tracker(torrent.infohash, current_url, fresh)
-        message = f"rewrote announce URL to {_redact(fresh)}"
-    else:
-        await client.add_tracker(torrent.infohash, fresh)
-        message = f"added announce URL {_redact(fresh)}"
-
     await client.reannounce(torrent.infohash)
-    return ActionResult(ActionKind.REFRESH_ANNOUNCE, True, message)
+    return ActionResult(ActionKind.REFRESH_ANNOUNCE, True, "; ".join(changes))
 
 
 async def recheck(client: TorrentClient, torrent: Torrent, **_) -> ActionResult:
@@ -84,10 +101,22 @@ async def lift_share_limits(client: TorrentClient, torrent: Torrent, **_) -> Act
             ActionKind.LIFT_SHARE_LIMITS, False, "no share limit is stopping this torrent"
         )
 
+    def lifted(own: float, name: str) -> float | None:
+        """New per-torrent value for a limit that is blocking.
+
+        A cap of the torrent's own goes back to "use the global setting". A cap
+        that *is* the global one cannot be lifted that way, since "use global" is
+        what stops it: the torrent gets "never stop" for that dimension.
+        """
+        if name not in blocking:
+            return own
+        return None if own > 0 else -1
+
     await client.set_share_limits(
         torrent.infohash,
-        ratio=None if "ratio" in blocking else torrent.ratio_limit,
-        seeding_minutes=None if "seeding time" in blocking else torrent.seeding_time_limit,
+        ratio=lifted(torrent.ratio_limit, "ratio"),
+        seeding_minutes=lifted(torrent.seeding_time_limit, "seeding time"),
+        inactive_minutes=lifted(torrent.inactive_seeding_time_limit, "inactive time"),
     )
     await client.resume(torrent.infohash)
     return ActionResult(
@@ -98,13 +127,8 @@ async def lift_share_limits(client: TorrentClient, torrent: Torrent, **_) -> Act
 
 
 def blocking_limits(torrent: Torrent) -> list[str]:
-    """Which per-torrent share limits this torrent has already met."""
-    blocking = []
-    if torrent.ratio_limit > 0 and torrent.ratio >= torrent.ratio_limit:
-        blocking.append("ratio")
-    if torrent.seeding_time_limit > 0 and torrent.seeding_time / 60 >= torrent.seeding_time_limit:
-        blocking.append("seeding time")
-    return blocking
+    """Which share limits, the torrent's own or the global one, it has met."""
+    return torrent.blocking_limits()
 
 
 async def toggle(
@@ -113,10 +137,23 @@ async def toggle(
     """Stop/start cycle — clears wedged libtorrent session state."""
     delay = recovery_cfg.toggle_pause_seconds if recovery_cfg else 10
     await client.pause(torrent.infohash)
-    await asyncio.sleep(delay)
-    await client.resume(torrent.infohash)
-    await client.reannounce(torrent.infohash)
-    return ActionResult(ActionKind.TOGGLE, True, f"paused for {delay}s and resumed")
+
+    async def finish() -> None:
+        # Off the scan: sleeping here held every later torrent for `delay`
+        # seconds. If the process dies in between, the torrent is left stopped
+        # under our own tag, which the next scan reads as "stopped unexpectedly"
+        # and resumes.
+        await asyncio.sleep(delay)
+        try:
+            await client.resume(torrent.infohash)
+            await client.reannounce(torrent.infohash)
+        except ClientError as exc:
+            log.warning("could not resume %s after the toggle: %s", torrent.name, exc)
+
+    task = asyncio.create_task(finish(), name="stallarr-toggle-resume")
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return ActionResult(ActionKind.TOGGLE, True, f"stopped; resuming in {delay}s")
 
 
 async def replace_torrent(

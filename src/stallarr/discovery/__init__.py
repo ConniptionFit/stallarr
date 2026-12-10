@@ -148,7 +148,7 @@ class Discovery:
         client = self.service.client
         if client is not None:
             try:
-                for torrent in await client.list_torrents():
+                for torrent in await self.service.torrent_view():
                     held_hashes.add(torrent.infohash.lower())
                     held_names.add(normalise_release(torrent.name))
             except ClientError as exc:
@@ -197,7 +197,7 @@ class Discovery:
         if client is not None and disc.category:
             try:
                 used = sum(
-                    t.size for t in await client.list_torrents() if t.category == disc.category
+                    t.size for t in await self.service.torrent_view() if t.category == disc.category
                 )
             except ClientError:
                 used = 0

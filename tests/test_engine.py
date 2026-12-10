@@ -34,8 +34,8 @@ class FakeClient:
     async def replace_tracker(self, infohash, old, new):
         await self._record("replace_tracker", infohash, old, new)
 
-    async def set_share_limits(self, infohash, *, ratio=None, seeding_minutes=None):
-        await self._record("set_share_limits", infohash, ratio, seeding_minutes)
+    async def set_share_limits(self, infohash, *, ratio=None, seeding_minutes=None, inactive_minutes=None):
+        await self._record("set_share_limits", infohash, ratio, seeding_minutes, inactive_minutes)
 
     def kinds(self) -> list[str]:
         return [c[0] for c in self.calls]

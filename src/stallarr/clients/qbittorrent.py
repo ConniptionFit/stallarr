@@ -171,11 +171,32 @@ class QbittorrentClient:
 
     # --- reads ----------------------------------------------------------------
 
+    async def _supports_include_trackers(self) -> bool:
+        """`torrents/info?includeTrackers=true` exists from qBittorrent 5.1.0."""
+        raw = (await self.version()).lstrip("v")
+        try:
+            parts = tuple(int(p) for p in raw.split(".")[:2])
+        except ValueError:
+            return False
+        return parts >= (5, 1)
+
     async def list_torrents(self) -> list[Torrent]:
-        resp = await self._get("/torrents/info")
+        """Every torrent with its trackers: one request on 5.1.0 or later,
+        one per torrent before that (2,000 torrents was 2,001 requests a scan)."""
+        include = await self._supports_include_trackers()
+        resp = await self._get("/torrents/info", params={"includeTrackers": "true"} if include else None)
         raw_list = self._json(resp, "/torrents/info")
         torrents = [self._parse(raw) for raw in raw_list]
-        await self._attach_trackers(torrents)
+        missing: list[Torrent] = []
+        for torrent, raw in zip(torrents, raw_list, strict=True):
+            embedded = raw.get("trackers") if include else None
+            if isinstance(embedded, list):
+                torrent.trackers = [self._tracker_entry(item) for item in embedded]
+            else:
+                # Not in the answer (an unexpected build): ask for it the old way.
+                missing.append(torrent)
+        if missing:
+            await self._attach_trackers(missing)
         return torrents
 
     async def get_torrent(self, infohash: str) -> Torrent | None:
@@ -204,17 +225,18 @@ class QbittorrentClient:
 
     async def get_trackers(self, infohash: str) -> list[TrackerEntry]:
         resp = await self._get("/torrents/trackers", params={"hash": infohash})
-        return [
-            TrackerEntry(
-                url=raw.get("url", ""),
-                status=int(raw.get("status", 1)),
-                message=raw.get("msg", "") or "",
-                num_peers=int(raw.get("num_peers", 0) or 0),
-                num_seeds=int(raw.get("num_seeds", -1) or -1),
-                num_leeches=int(raw.get("num_leeches", -1) or -1),
-            )
-            for raw in self._json(resp, "/torrents/trackers")
-        ]
+        return [self._tracker_entry(raw) for raw in self._json(resp, "/torrents/trackers")]
+
+    @staticmethod
+    def _tracker_entry(raw: dict) -> TrackerEntry:
+        return TrackerEntry(
+            url=raw.get("url", ""),
+            status=int(raw.get("status", 1)),
+            message=raw.get("msg", "") or "",
+            num_peers=int(raw.get("num_peers", 0) or 0),
+            num_seeds=int(raw.get("num_seeds", -1) or -1),
+            num_leeches=int(raw.get("num_leeches", -1) or -1),
+        )
 
     @staticmethod
     def _parse(raw: dict) -> Torrent:
@@ -243,6 +265,10 @@ class QbittorrentClient:
             ratio_limit=float(raw.get("ratio_limit", -2) or -2),
             seeding_time_limit=int(raw.get("seeding_time_limit", -2) or -2),
             inactive_seeding_time_limit=int(raw.get("inactive_seeding_time_limit", -2) or -2),
+            max_ratio=_num(raw.get("max_ratio"), -1.0),
+            max_seeding_time=int(_num(raw.get("max_seeding_time"), -1)),
+            max_inactive_seeding_time=int(_num(raw.get("max_inactive_seeding_time"), -1)),
+            reannounce_in=int(_num(raw.get("reannounce"), -1)),
             share_limit_action=raw.get("share_limit_action", "") or "",
             share_limits_mode=raw.get("share_limits_mode", "") or "",
             category=raw.get("category", "") or "",
@@ -442,3 +468,11 @@ class QbittorrentClient:
         if not data.startswith(b"d"):
             raise ClientError(f"export for {infohash[:8]} was not a .torrent file")
         return data
+
+
+def _num(value: Any, default: float) -> float:
+    """A number from the client, or the default when it is absent or not one."""
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
