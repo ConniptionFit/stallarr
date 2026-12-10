@@ -1,9 +1,18 @@
 """Prowlarr import. Fixtures are trimmed copies of a real /api/v1/indexer body."""
 
+import asyncio
+
 import pytest
 
+from stallarr import db
 from stallarr.config import Config
 from stallarr.integrations import prowlarr
+
+
+@pytest.fixture(autouse=True)
+async def _clean_probe_cache():
+    await db.init()
+    await asyncio.to_thread(db._exec, "DELETE FROM probe_cache", ())
 
 
 def indexer(name, definition, urls, fields, protocol="torrent"):
@@ -214,3 +223,48 @@ async def test_public_view_never_carries_secret_values():
 )
 def test_definition_names_become_stable_tracker_ids(definition, expected):
     assert prowlarr._slug(definition) == expected
+
+
+async def test_a_second_sync_does_not_probe_again_until_asked(monkeypatch):
+    calls = []
+
+    async def answers(url, api_key):
+        calls.append(url)
+        return True
+
+    monkeypatch.setattr(prowlarr, "_speaks_unit3d", answers)
+    await prowlarr.plan([UNKNOWN])
+    await prowlarr.plan([UNKNOWN])
+    assert len(calls) == 1
+    await prowlarr.plan([UNKNOWN], reprobe=True)
+    assert len(calls) == 2
+
+
+async def test_a_new_key_is_a_new_probe(monkeypatch):
+    calls = []
+
+    async def answers(url, api_key):
+        calls.append(api_key)
+        return False
+
+    monkeypatch.setattr(prowlarr, "_speaks_unit3d", answers)
+    await prowlarr.plan([UNKNOWN])
+    other = dict(UNKNOWN)
+    other["fields"] = [dict(f, value="tok-new") if f["name"].lower() == "apikey" else f for f in UNKNOWN["fields"]]
+    await prowlarr.plan([other])
+    assert len(calls) == 2
+
+
+async def test_sync_flags_trackers_whose_indexer_left_prowlarr(monkeypatch):
+    from stallarr.config import TrackerConfig
+
+    cfg = Config()
+    cfg.trackers["old"] = TrackerConfig(id="old", source="prowlarr")
+
+    async def none(self):
+        return []
+
+    monkeypatch.setattr(prowlarr.ProwlarrClient, "indexers", none)
+    result = await prowlarr.sync(cfg, probe=False)
+    assert result["gone_from_prowlarr"] == ["old"]
+    assert "old" in cfg.trackers

@@ -403,7 +403,9 @@ class StallarrService:
         from .integrations import prowlarr
 
         try:
-            result = await prowlarr.sync(self.cfg, overwrite=True)
+            result = await prowlarr.sync(
+                self.cfg, overwrite=True, enable=self.cfg.prowlarr.enable_new_trackers
+            )
         except prowlarr.ProwlarrError as exc:
             log.warning("Prowlarr auto-sync skipped: %s", exc)
             self.record_prowlarr_sync(error=str(exc), trigger="auto")
@@ -1633,6 +1635,25 @@ class StallarrService:
             torrents = await self.client.list_torrents()
             self._view_torrents, self._view_at = torrents, time.time()
             return torrents
+
+    def unmatched_hosts(self) -> list[dict[str, Any]]:
+        """Announce hosts in the client that no tracker claims (B-02).
+
+        From the last scan's torrent list, so it costs nothing. A host here is
+        a site whose torrents are not being monitored: its domain differs from
+        the one a tracker was configured with.
+        """
+        counts: dict[str, int] = {}
+        for torrent in self._view_torrents:
+            hosts = torrent.tracker_hosts
+            if not hosts or self.router.for_hosts(hosts) is not None:
+                continue
+            for host in hosts:
+                counts[host] = counts.get(host, 0) + 1
+        return [
+            {"host": host, "torrents": n}
+            for host, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
 
     async def _local_seed_counts(self) -> dict[str, int]:
         """How many torrents we are actually seeding, per tracker."""

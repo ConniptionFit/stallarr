@@ -287,6 +287,12 @@ Two things Prowlarr can't give you, because it searches rather than seeds:
   `refresh announce` repair step is unavailable for that tracker; everything
   else works.
 
+A new tracker found by an automatic sync stays disabled unless you turn on
+*Enable new trackers* (Prowlarr settings). Trackers that disappear from Prowlarr
+are reported in the sync result, never deleted. Each site's UNIT3D probe result
+is remembered for 7 days; the preview and import calls accept `reprobe: true` to
+ask again. Where Prowlarr masks a site's API key the sync result says so.
+
 Tick *sync automatically* to re-import on a schedule (**Sync every**, default
 60 minutes, never less than 15) as well as at startup and on every save. New
 trackers in Prowlarr then appear here on their own, and a key rotated there
@@ -312,6 +318,9 @@ Set both. Capabilities shown on the Trackers tab update to reflect what each
 plugin can actually do with the credentials you gave it.
 
 ## Seeding obligations
+
+Only IPTorrents publishes such a list today. Other sites (UNIT3D has no
+equivalent endpoint) get no obligation tracking, digest or "averted" count.
 
 Trackers that publish a "you still owe seeding on these" page are read once per
 scan, and the rows matched against your client by release name. A match raises

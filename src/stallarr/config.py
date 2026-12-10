@@ -345,6 +345,9 @@ class ProwlarrConfig(BaseModel):
     #: click. Overwrites API keys and URLs with Prowlarr's; never touches
     #: passkeys or cookies, which Prowlarr cannot supply.
     auto_sync: bool = False
+    #: Whether a tracker an auto-sync brings in for the first time starts
+    #: enabled. Off by default: enabling one starts calls to a private site.
+    enable_new_trackers: bool = False
     #: Floored at MIN_PROWLARR_SYNC_MINUTES. Each run is one Prowlarr call plus
     #: one probe per site not yet confirmed as UNIT3D.
     sync_interval_minutes: int = Field(60, ge=1)

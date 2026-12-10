@@ -166,6 +166,16 @@ CREATE TABLE IF NOT EXISTS discovered (
 );
 CREATE INDEX IF NOT EXISTS idx_discovered_at ON discovered (grabbed_at DESC);
 
+-- What a probe of a site's UNIT3D API said, so a sync does not re-ask every
+-- site (and re-send its key) each run. `key_digest` ties a verdict to the key
+-- it was reached with: a new key is a new question.
+CREATE TABLE IF NOT EXISTS probe_cache (
+    site       TEXT PRIMARY KEY,
+    key_digest TEXT NOT NULL,
+    verdict    INTEGER NOT NULL,
+    probed_at  INTEGER NOT NULL
+);
+
 -- When each tracker was last browsed. In sqlite so a restart or a settings
 -- save cannot reset the floor between two browses of the same site (R-07).
 CREATE TABLE IF NOT EXISTS browse_log (
@@ -1009,6 +1019,29 @@ async def record_grab(
            (tracker, torrent_id, infohash, name, size, score, strategy, free_pct, grabbed_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (tracker, torrent_id, infohash, name, size, score, strategy, free_pct, int(time.time())),
+    )
+
+
+async def probe_verdict(site: str, key_digest: str, max_age: float) -> bool | None:
+    rows = await asyncio.to_thread(
+        _rows,
+        "SELECT verdict, probed_at, key_digest FROM probe_cache WHERE site = ?",
+        (site,),
+    )
+    if not rows or rows[0]["key_digest"] != key_digest:
+        return None
+    if time.time() - rows[0]["probed_at"] > max_age:
+        return None
+    return bool(rows[0]["verdict"])
+
+
+async def store_probe_verdict(site: str, key_digest: str, verdict: bool) -> None:
+    await asyncio.to_thread(
+        _exec,
+        "INSERT INTO probe_cache (site, key_digest, verdict, probed_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(site) DO UPDATE SET key_digest = excluded.key_digest, "
+        "verdict = excluded.verdict, probed_at = excluded.probed_at",
+        (site, key_digest, int(verdict), int(time.time())),
     )
 
 

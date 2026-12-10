@@ -338,7 +338,8 @@
           <div class="field"><label>Prowlarr API key</label>
             <input id="prowlarr-key" type="password" placeholder="Settings → General"></div>
           <div class="field"><label>&nbsp;</label>
-            <label class="inline"><input type="checkbox" id="prowlarr-autosync"> sync automatically</label></div>
+            <label class="inline"><input type="checkbox" id="prowlarr-autosync"> sync automatically</label>
+            <label class="inline"><input type="checkbox" id="prowlarr-enable-new"> enable new trackers</label></div>
           <div class="field"><label>Sync every (minutes)</label>
             <input id="prowlarr-interval" type="number" min="15" step="5" placeholder="60"></div>
         </div>
@@ -375,6 +376,14 @@
         </div>
       </div>
 
+      <div class="glass card" id="unmatched-card" hidden>
+        <div class="card-head">
+          <h2>Announce hosts no tracker claims</h2>
+          <span class="muted">Torrents on these hosts are not monitored. Add the host to a tracker's extra hosts above.</span>
+        </div>
+        <div id="unmatched-hosts"></div>
+      </div>
+
       <div class="glass card">
         <div class="card-head">
           <h2>Account stats</h2>
@@ -390,6 +399,7 @@
         <div class="card-head">
           <h2>Actively seeding</h2>
           <span class="muted" id="seeding-count"></span>
+          <span class="muted">Seeding obligations (hit-and-run lists) are read for IPTorrents only; other sites do not publish one.</span>
         </div>
 
         <div class="filters torrent-filters">

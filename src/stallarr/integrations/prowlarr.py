@@ -34,6 +34,7 @@ answered once has not stopped running UNIT3D.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -42,6 +43,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .. import db
 from ..config import Config, ProwlarrConfig, TrackerConfig
 from ..trackers import discover, registry
 from ..utils import normalise_host, redact_secrets
@@ -228,11 +230,28 @@ async def _speaks_unit3d(url: str, api_key: str) -> bool:
     return isinstance(payload, dict) and isinstance(payload.get("data"), list)
 
 
+#: How long a probe verdict stands. A site's stack does not change week to week,
+#: and every probe sends its API key to a private tracker (P-03).
+PROBE_TTL_SECONDS = 7 * 86400
+
+
+async def _cached_probe(url: str, api_key: str, *, reprobe: bool) -> bool:
+    digest = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    if not reprobe:
+        cached = await db.probe_verdict(url, digest, PROBE_TTL_SECONDS)
+        if cached is not None:
+            return cached
+    verdict = await _speaks_unit3d(url, api_key)
+    await db.store_probe_verdict(url, digest, verdict)
+    return verdict
+
+
 async def plan(
     indexers: list[dict[str, Any]],
     *,
     probe: bool = True,
     known: dict[str, str] | None = None,
+    reprobe: bool = False,
 ) -> list[Proposal]:
     """Resolve Prowlarr indexers into things stallarr could configure.
 
@@ -260,6 +279,14 @@ async def plan(
             if target and usable:
                 values.setdefault(target, usable)
 
+        masked_key = not values.get("api_key") and any(
+            _FIELD_MAP.get(k.lower()) == "api_key" and isinstance(v, str) and _MASK.match(v.strip())
+            for k, v in fields.items()
+        )
+        key_note = (
+            "; Prowlarr masked the API key, so enter it here" if masked_key else ""
+        )
+
         matched = _match_existing(hosts, slug)
         if matched:
             proposals.append(
@@ -269,14 +296,14 @@ async def plan(
                     url=url,
                     hosts=hosts,
                     values=values,
-                    detail=f"matches the {matched} plugin",
+                    detail=f"matches the {matched} plugin{key_note}",
                 )
             )
             continue
 
         has_key = bool(values.get("api_key"))
         already_unit3d = known.get(slug) == "unit3d"
-        is_unit3d = has_key and (not probe or already_unit3d or await _speaks_unit3d(url, values["api_key"]))
+        is_unit3d = has_key and (not probe or already_unit3d or await _cached_probe(url, values["api_key"], reprobe=reprobe))
         if is_unit3d:
             proposals.append(
                 Proposal(
@@ -286,7 +313,7 @@ async def plan(
                     hosts=hosts,
                     values=values,
                     plugin="unit3d",
-                    detail="no plugin file — UNIT3D API confirmed, will use the generic driver",
+                    detail="no plugin file — UNIT3D API confirmed, will use the generic driver" + key_note,
                 )
             )
         elif hosts:
@@ -303,6 +330,7 @@ async def plan(
                     detail=(
                         "no plugin file and no UNIT3D API answered — added for monitoring "
                         "from client data; site lookups need a plugin (ADDING_A_TRACKER.md)"
+                        + key_note
                     ),
                 )
             )
@@ -416,17 +444,30 @@ def apply(
 
 
 async def sync(
-    cfg: Config, *, overwrite: bool = False, probe: bool = True, enable: bool = True
+    cfg: Config,
+    *,
+    overwrite: bool = False,
+    probe: bool = True,
+    enable: bool = True,
+    reprobe: bool = False,
 ) -> dict[str, Any]:
     """Fetch, plan and apply in one go. Mutates `cfg`; the caller saves it."""
     indexers = await ProwlarrClient(cfg.prowlarr).indexers()
     # A blank base means unit3d to build_plugin, so it means unit3d here too.
     known = {tracker_id: t.plugin or "unit3d" for tracker_id, t in cfg.trackers.items()}
-    proposals = await plan(indexers, probe=probe, known=known)
+    proposals = await plan(indexers, probe=probe, known=known, reprobe=reprobe)
     result = apply(cfg, proposals, overwrite=overwrite, enable=enable)
     result["added"] = [i["tracker_id"] for i in result["imported"] if "created" in i["changed"]]
     result["updated"] = [
         i["tracker_id"] for i in result["imported"] if i["changed"] and "created" not in i["changed"]
     ]
     result["proposals"] = [p.public() for p in proposals]
+    # Entries this import created whose indexer has left Prowlarr. Reported,
+    # never deleted: the user may still be seeding on that site (P-02).
+    listed = {p.tracker_id for p in proposals}
+    result["gone_from_prowlarr"] = sorted(
+        tracker_id
+        for tracker_id, t in cfg.trackers.items()
+        if t.source == SOURCE and tracker_id not in listed and tracker_id not in cfg.prowlarr.excluded
+    )
     return result

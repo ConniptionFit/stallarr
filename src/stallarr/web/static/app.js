@@ -292,6 +292,7 @@ async function refreshOnce() {
       if (!editing) renderPlugins(status);
       renderProwlarrLast(status.prowlarr);
       await loadTrackerStats();
+      await loadUnmatchedHosts();
     }
     if (state.activeTab === 'seeding') await loadSeeding();
     if (state.activeTab === 'discover') await loadDiscover();
@@ -1648,6 +1649,16 @@ $('#save-trackers').addEventListener('click', async () => {
  *  Two kinds of figure sit on each card and are kept visibly apart: what the
  *  *site* says about your account (above the rule) and what your *client* is
  *  doing with that site's torrents (below it). */
+async function loadUnmatchedHosts() {
+  const { hosts } = await api('/unmatched-hosts');
+  $('#unmatched-card').hidden = !hosts.length;
+  $('#unmatched-hosts').innerHTML = hosts.length
+    ? `<table class="table"><thead><tr><th>Announce host</th><th>Torrents</th></tr></thead><tbody>${
+      hosts.map((h) => `<tr><td><code>${esc(h.host)}</code></td><td class="num">${h.torrents}</td></tr>`).join('')
+    }</tbody></table>`
+    : '';
+}
+
 async function loadTrackerStats() {
   const stats = await api('/tracker-stats');
   const entries = Object.entries(stats);
@@ -1788,6 +1799,9 @@ $('#prowlarr-import').addEventListener('click', async () => {
   toast(added || updated
     ? `Added ${added}, updated ${updated} tracker(s)`
     : 'Everything was already up to date', 'good');
+  if ((res.gone_from_prowlarr || []).length) {
+    toast(`No longer in Prowlarr (kept): ${res.gone_from_prowlarr.join(', ')}`, 'warn');
+  }
   state.trackerDraft = {};
   await Promise.all([loadConfig(), loadPlugins()]);
   await saveProwlarrSettings();
@@ -1801,6 +1815,7 @@ async function saveProwlarrSettings() {
     url: payload.url,
     api_key: payload.api_key,
     auto_sync: $('#prowlarr-autosync').checked,
+    enable_new_trackers: $('#prowlarr-enable-new').checked,
     sync_interval_minutes: prowlarrInterval(),
   };
   // Same rule as the settings form: an env-pinned value sent from here would be
@@ -1841,6 +1856,7 @@ $('#prowlarr-interval').addEventListener('change', async () => {
   } catch (err) { toast(err.message, 'bad'); }
 });
 
+$('#prowlarr-enable-new').addEventListener('change', () => $('#prowlarr-autosync').dispatchEvent(new Event('change')));
 $('#prowlarr-autosync').addEventListener('change', async () => {
   try {
     await saveProwlarrSettings();
@@ -1854,6 +1870,7 @@ function renderProwlarrSettings() {
   $('#prowlarr-key').value = '';
   $('#prowlarr-key').placeholder = cfg.api_key === SENTINEL ? 'saved — leave blank to keep' : 'Settings → General';
   $('#prowlarr-autosync').checked = !!cfg.auto_sync;
+  $('#prowlarr-enable-new').checked = !!cfg.enable_new_trackers;
   $('#prowlarr-interval').value = cfg.sync_interval_minutes || 60;
 
   const pinned = state.meta.env_pinned || {};
