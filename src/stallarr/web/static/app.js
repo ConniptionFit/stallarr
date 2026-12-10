@@ -89,6 +89,8 @@ const FRIENDLY = {
   unregistered: 'Deleted on tracker',
   tracker_down: 'Tracker unreachable',
   tracker_auth: 'Tracker rejected passkey',
+  tracker_account: 'Tracker refuses the account or client',
+  in_moderation: 'Held in moderation',
   not_announcing: 'Not announcing',
   stalled_download: 'Download stalled',
   stalled_upload: 'Seeding, not uploading',

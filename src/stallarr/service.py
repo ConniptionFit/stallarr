@@ -1365,6 +1365,8 @@ def _apply_seeding_requirement(
 
     A torrent that is already uploading is left alone. It is doing the one thing
     that clears the debt, and reannouncing it would burn the ladder for nothing.
+    So is a complete, running torrent with no other finding: it is seeding with
+    nobody to upload to, which the tracker's list cannot change.
     """
     by_name = requirements.get(diagnosis.tracker_id or "")
     if not by_name:
@@ -1381,6 +1383,12 @@ def _apply_seeding_requirement(
     # place on an uploading torrent is how a live obligation gets condemned.
     diagnosis.findings = [f for f in diagnosis.findings if f.ailment != Ailment.UNREGISTERED]
     if diagnosis.torrent.upspeed > 0 and not diagnosis.torrent.is_paused:
+        return
+    # A complete torrent that is running and has nothing else wrong is doing all
+    # it can: no peers wanting data is not a fault. Flagging it would send a
+    # resume or reannounce at a healthy seed on every scan until the debt clears.
+    torrent = diagnosis.torrent
+    if torrent.is_complete and not torrent.is_paused and not diagnosis.findings:
         return
 
     # Front of the list so it wins the severity tie in `Diagnosis.primary`

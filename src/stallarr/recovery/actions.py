@@ -84,10 +84,22 @@ async def lift_share_limits(client: TorrentClient, torrent: Torrent, **_) -> Act
             ActionKind.LIFT_SHARE_LIMITS, False, "no share limit is stopping this torrent"
         )
 
+    def lifted(own: float, name: str) -> float | None:
+        """New per-torrent value for a limit that is blocking.
+
+        A cap of the torrent's own goes back to "use the global setting". A cap
+        that *is* the global one cannot be lifted that way, since "use global" is
+        what stops it: the torrent gets "never stop" for that dimension.
+        """
+        if name not in blocking:
+            return own
+        return None if own > 0 else -1
+
     await client.set_share_limits(
         torrent.infohash,
-        ratio=None if "ratio" in blocking else torrent.ratio_limit,
-        seeding_minutes=None if "seeding time" in blocking else torrent.seeding_time_limit,
+        ratio=lifted(torrent.ratio_limit, "ratio"),
+        seeding_minutes=lifted(torrent.seeding_time_limit, "seeding time"),
+        inactive_minutes=lifted(torrent.inactive_seeding_time_limit, "inactive time"),
     )
     await client.resume(torrent.infohash)
     return ActionResult(
@@ -98,13 +110,8 @@ async def lift_share_limits(client: TorrentClient, torrent: Torrent, **_) -> Act
 
 
 def blocking_limits(torrent: Torrent) -> list[str]:
-    """Which per-torrent share limits this torrent has already met."""
-    blocking = []
-    if torrent.ratio_limit > 0 and torrent.ratio >= torrent.ratio_limit:
-        blocking.append("ratio")
-    if torrent.seeding_time_limit > 0 and torrent.seeding_time / 60 >= torrent.seeding_time_limit:
-        blocking.append("seeding time")
-    return blocking
+    """Which share limits, the torrent's own or the global one, it has met."""
+    return torrent.blocking_limits()
 
 
 async def toggle(

@@ -84,38 +84,53 @@ def _check_trackers(torrent: Torrent, plugin: TrackerPlugin | None, findings: li
     if not real:
         return
 
+    verdicts = {
+        id(entry): (
+            plugin.classify_message(entry.message) if plugin else _default_classify(entry.message)
+        )
+        for entry in real
+    }
     for entry in real:
-        verdict = plugin.classify_message(entry.message) if plugin else _default_classify(entry.message)
-        if verdict not in ("unregistered", "auth"):
+        verdict = verdicts[id(entry)]
+        if verdict not in ("unregistered", "auth", "account", "client_banned", "moderation"):
             continue
         # One dead tracker on a multi-tracker torrent is not grounds to condemn
         # it, or to rewrite its announce URL, while another entry still works.
         if any(other.working for other in real if other is not entry):
             continue
+        detail = f"{entry.host}: {entry.message}"
         if verdict == "unregistered":
-            findings.append(Finding(Ailment.UNREGISTERED, f"{entry.host}: {entry.message}", source="announce"))
+            findings.append(Finding(Ailment.UNREGISTERED, detail, source="announce"))
+        elif verdict == "auth":
+            findings.append(Finding(Ailment.TRACKER_AUTH, detail))
+        elif verdict == "moderation":
+            findings.append(Finding(Ailment.IN_MODERATION, detail))
         else:
-            findings.append(Finding(Ailment.TRACKER_AUTH, f"{entry.host}: {entry.message}"))
+            findings.append(Finding(Ailment.TRACKER_ACCOUNT, detail))
         return
+
+    # A site telling us to wait is not a site that is down; our own announce
+    # inside its window is what produced the message.
+    counted = [e for e in real if verdicts[id(e)] != "rate_limited"]
 
     # Only call the tracker down when *every* real tracker is failing; a torrent
     # with one dead backup tracker is still perfectly healthy.
-    if all(not entry.working for entry in real):
-        detail = next((e.message for e in real if e.message), "no working tracker")
-        findings.append(Finding(Ailment.TRACKER_DOWN, f"all {len(real)} tracker(s) failing: {detail}"))
+    if counted and all(not entry.working for entry in counted):
+        detail = next((e.message for e in counted if e.message), "no working tracker")
+        findings.append(
+            Finding(Ailment.TRACKER_DOWN, f"all {len(counted)} tracker(s) failing: {detail}")
+        )
 
 
 def _default_classify(message: str) -> str | None:
-    from ..trackers.base import AUTH_MARKERS, UNREGISTERED_MARKERS
+    from ..trackers.base import UNREGISTERED_MARKERS, classify_common
 
     low = (message or "").lower()
     if not low:
         return None
     if any(marker in low for marker in UNREGISTERED_MARKERS):
         return "unregistered"
-    if any(marker in low for marker in AUTH_MARKERS):
-        return "auth"
-    return None
+    return classify_common(low)
 
 
 def _check_paused(torrent: Torrent, rules: RuleConfig, findings: list[Finding]) -> None:
@@ -148,12 +163,16 @@ def _share_limit_reason(torrent: Torrent) -> str:
     hand-paused one are both `stoppedUP`. Resuming one is futile: it is stopped
     again within seconds.
     """
-    if torrent.ratio_limit > 0 and torrent.ratio >= torrent.ratio_limit:
-        return f"ratio {torrent.ratio:.2f} reached its limit of {torrent.ratio_limit:g}"
-    if torrent.seeding_time_limit > 0 and torrent.seeding_time / 60 >= torrent.seeding_time_limit:
-        days = torrent.seeding_time_limit / 1440
-        return f"seeding time reached its limit of {torrent.seeding_time_limit} min ({days:.1f} days)"
-    return ""
+    blocking = torrent.blocking_limits()
+    if not blocking:
+        return ""
+    ratio, seeding, inactive = torrent.effective_limits()
+    if "ratio" in blocking:
+        return f"ratio {torrent.ratio:.2f} reached its limit of {ratio:g}"
+    if "seeding time" in blocking:
+        days = seeding / 1440
+        return f"seeding time reached its limit of {int(seeding)} min ({days:.1f} days)"
+    return f"inactive for over {int(inactive)} min, the inactive seeding limit"
 
 
 def _check_announcing(torrent: Torrent, rules: RuleConfig, findings: list[Finding]) -> None:
@@ -282,27 +301,4 @@ async def enrich(
     # The torrent exists, so a "tracker down" reading was a transient blip.
     diagnosis.findings = [f for f in diagnosis.findings if f.ailment is not Ailment.UNREGISTERED]
 
-    _check_hit_and_run(diagnosis, info, plugin, rules)
     return True
-
-
-def _check_hit_and_run(diagnosis, info, plugin, rules: RuleConfig) -> None:
-    from ..trackers.base import Capability
-
-    if not plugin.can(Capability.HNR):
-        return
-    if info.hit_and_run:
-        diagnosis.findings.append(
-            Finding(Ailment.HIT_AND_RUN_RISK, f"{plugin.name} has flagged this as a hit-and-run")
-        )
-        return
-
-    required, current = info.seedtime_required, info.seedtime_current
-    if not required or current is None:
-        return
-    remaining = required - current
-    if 0 < remaining <= required * rules.hnr_margin:
-        hours = remaining / 3600
-        diagnosis.findings.append(
-            Finding(Ailment.HIT_AND_RUN_RISK, f"{hours:.1f}h of required seed time left")
-        )

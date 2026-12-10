@@ -11,7 +11,7 @@ import httpx
 
 from .. import db
 from ..config import NotifyConfig
-from ..models import ActionKind, ActionResult, Diagnosis, Severity
+from ..models import ActionKind, ActionResult, Ailment, Diagnosis, Severity
 from ..utils import redact_secrets, truncate
 
 log = logging.getLogger(__name__)
@@ -85,6 +85,10 @@ class Notifier:
         # only passed before because the soak was longer than the dedupe window.
         deleted = result is not None and result.kind is ActionKind.DELETE and not result.dry_run
         key = f"{diagnosis.torrent.infohash}:{finding.ailment}"
+        if finding.ailment is Ailment.TRACKER_ACCOUNT:
+            # The account is refused for every torrent on the site alike; one
+            # alert per tracker, not one per torrent it holds.
+            key = f"{diagnosis.tracker_id or 'unknown'}:{finding.ailment}"
         if not deleted and not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
             return
 

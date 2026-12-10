@@ -70,7 +70,6 @@ class RuleConfig(BaseModel):
     #: Torrents whose last announce is older than this are "not announcing".
     announce_timeout_minutes: int = Field(60, ge=1)
     #: Warn when seed time is within this fraction of the tracker's requirement.
-    hnr_margin: float = Field(0.15, ge=0, le=1)
     #: Only inspect these categories (empty = all).
     only_categories: list[str] = Field(default_factory=list)
     ignore_categories: list[str] = Field(default_factory=list)

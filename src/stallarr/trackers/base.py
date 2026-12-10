@@ -86,6 +86,31 @@ UNREGISTERED_MARKERS = (
 )
 
 #: Tracker messages that mean "your credentials are wrong", not "the site is down".
+#: The announce answered, and the answer is "not now" rather than "broken".
+#: Stock UNIT3D wording (app/Exceptions/TrackerException.php, codes 162).
+RATE_LIMITED_MARKERS = ("min interval", "respect the min", "slow down")
+
+#: The account or the client is refused. Nothing done to one torrent changes it.
+#: UNIT3D codes 127, 128, 126, 125, 141, 142, 163, 164, 170, 138, 160, 161.
+ACCOUNT_MARKERS = (
+    "your account is not enabled",
+    "downloading privileges have been disabled",
+    "account is disabled",
+    "ratio is too low",
+    "slot limit is reached",
+    "rate limit. you can only seed/leech",
+    "cannot seed the same torrent from more than",
+    "already downloading the same torrent",
+)
+CLIENT_BANNED_MARKERS = (
+    "is not acceptable",
+    "banned due to",
+    "your client is too old",
+)
+
+#: UNIT3D code 151: a pending or rejected torrent the account may not announce.
+MODERATION_MARKERS = ("do not have permission to access a",)
+
 AUTH_MARKERS = (
     "passkey",
     "invalid passkey",
@@ -99,6 +124,26 @@ AUTH_MARKERS = (
     "invalid announce key",
     "missing passkey",
 )
+
+
+def classify_common(low: str) -> str | None:
+    """Classify an already lower-cased announce message against the shared lists.
+
+    Order matters: a softer "not now" or "not you" reading has to win over the
+    generic auth markers, because "passkey" appears in plenty of messages that a
+    URL rewrite cannot fix.
+    """
+    if any(marker in low for marker in RATE_LIMITED_MARKERS):
+        return "rate_limited"
+    if any(marker in low for marker in MODERATION_MARKERS):
+        return "moderation"
+    if any(marker in low for marker in CLIENT_BANNED_MARKERS):
+        return "client_banned"
+    if any(marker in low for marker in ACCOUNT_MARKERS):
+        return "account"
+    if any(marker in low for marker in AUTH_MARKERS):
+        return "auth"
+    return None
 
 
 class TrackerPlugin:
@@ -262,9 +307,7 @@ class TrackerPlugin:
             return None
         if any(marker in low for marker in UNREGISTERED_MARKERS):
             return "unregistered"
-        if any(marker in low for marker in AUTH_MARKERS):
-            return "auth"
-        return None
+        return classify_common(low)
 
     async def health(self) -> TrackerHealth:
         """Cheap reachability check shown on the dashboard."""

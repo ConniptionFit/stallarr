@@ -87,6 +87,14 @@ class Torrent:
     ratio_limit: float = -2.0
     seeding_time_limit: int = -2
     inactive_seeding_time_limit: int = -2
+    #: The limits the client actually enforces: the per-torrent one, or the
+    #: global one when the torrent says "use global". -1 means no limit. Minutes
+    #: for the times (the qBittorrent source; its wiki says seconds, which would
+    #: only make a limit look larger and so never trigger a false block).
+    #: Without these a torrent stopped by a *global* cap is invisible.
+    max_ratio: float = -1.0
+    max_seeding_time: int = -1
+    max_inactive_seeding_time: int = -1
     #: What the client does when a limit is reached ("Default", "Stop",
     #: "Remove", …). qBittorrent 5 requires it on every share-limit write, so it
     #: has to be read back and resent — omitting it is rejected outright, and
@@ -121,6 +129,36 @@ class Torrent:
     def is_paused(self) -> bool:
         return self.state is TorrentState.PAUSED
 
+    def effective_limits(self) -> tuple[float, int, int]:
+        """(ratio, seeding minutes, inactive minutes) in force; <= 0 is none.
+
+        A positive per-torrent value always wins. Otherwise the client's own
+        effective value is used, which carries the global setting.
+        """
+        ratio = self.ratio_limit if self.ratio_limit > 0 else self.max_ratio
+        seeding = self.seeding_time_limit if self.seeding_time_limit > 0 else self.max_seeding_time
+        inactive = (
+            self.inactive_seeding_time_limit
+            if self.inactive_seeding_time_limit > 0
+            else self.max_inactive_seeding_time
+        )
+        return ratio, seeding, inactive
+
+    def blocking_limits(self, now: float | None = None) -> list[str]:
+        """Which share limits (own or global) this torrent has already met."""
+        import time as _time
+
+        now = _time.time() if now is None else now
+        ratio, seeding, inactive = self.effective_limits()
+        blocking = []
+        if ratio > 0 and self.ratio >= ratio:
+            blocking.append("ratio")
+        if seeding > 0 and self.seeding_time / 60 >= seeding:
+            blocking.append("seeding time")
+        if inactive > 0 and self.last_activity > 0 and (now - self.last_activity) / 60 >= inactive:
+            blocking.append("inactive time")
+        return blocking
+
     @property
     def real_trackers(self) -> list[TrackerEntry]:
         return [t for t in self.trackers if not t.is_special]
@@ -148,6 +186,11 @@ class Ailment(StrEnum):
     UNREGISTERED = "unregistered"
     TRACKER_DOWN = "tracker_down"
     TRACKER_AUTH = "tracker_auth"
+    #: The account or client is refused (disabled, downloads removed, ratio,
+    #: slots, banned client). No torrent-level repair changes that.
+    TRACKER_ACCOUNT = "tracker_account"
+    #: The site is holding the torrent in moderation; it will clear by itself.
+    IN_MODERATION = "in_moderation"
     NOT_ANNOUNCING = "not_announcing"
     STALLED_DOWNLOAD = "stalled_download"
     STALLED_UPLOAD = "stalled_upload"
@@ -165,6 +208,8 @@ AILMENT_SEVERITY: dict[Ailment, Severity] = {
     Ailment.MISSING_FILES: Severity.CRITICAL,
     Ailment.HIT_AND_RUN_RISK: Severity.CRITICAL,
     Ailment.TRACKER_AUTH: Severity.CRITICAL,
+    Ailment.TRACKER_ACCOUNT: Severity.CRITICAL,
+    Ailment.IN_MODERATION: Severity.INFO,
     Ailment.CLIENT_ERROR: Severity.WARNING,
     Ailment.NOT_ANNOUNCING: Severity.WARNING,
     Ailment.STALLED_DOWNLOAD: Severity.WARNING,
@@ -286,6 +331,10 @@ AILMENT_ACTIONS: dict[Ailment, tuple[ActionKind, ...]] = {
         ActionKind.REANNOUNCE,
         ActionKind.ESCALATE,
     ),
+    # Nothing a torrent-level step can change: tell a human once.
+    Ailment.TRACKER_ACCOUNT: (ActionKind.ESCALATE,),
+    # Waiting is the only remedy, and it needs no action.
+    Ailment.IN_MODERATION: (),
     # The site is having a bad day; retrying is genuinely all we can do.
     Ailment.TRACKER_DOWN: (ActionKind.REANNOUNCE, ActionKind.ESCALATE),
     Ailment.NOT_ANNOUNCING: (

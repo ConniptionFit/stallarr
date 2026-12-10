@@ -22,6 +22,7 @@ from ..models import (
     ActionResult,
     Ailment,
     Diagnosis,
+    Torrent,
 )
 from ..trackers import TrackerRouter
 from ..trackers.base import TrackerPlugin
@@ -29,6 +30,20 @@ from ..utils import redact_secrets
 from .actions import HANDLERS, REQUIRED_CAPABILITY, blocking_limits
 
 log = logging.getLogger(__name__)
+
+
+def _applicable(step: ActionKind, torrent: Torrent) -> bool:
+    """Whether a step can change anything for this torrent right now.
+
+    Resuming a running torrent reports success and does nothing, and so does
+    lifting a share limit nothing is enforcing; either one spends an attempt
+    and lets the ladder walk on towards escalation.
+    """
+    if step is ActionKind.RESUME:
+        return torrent.is_paused
+    if step is ActionKind.LIFT_SHARE_LIMITS:
+        return bool(blocking_limits(torrent))
+    return True
 
 
 class RecoveryEngine:
@@ -48,7 +63,7 @@ class RecoveryEngine:
 
         attempts = await db.get_attempts(torrent.infohash, finding.ailment)
         step = self._forced_step(diagnosis, attempts) or self._next_step(
-            finding.ailment, attempts, plugin
+            finding.ailment, attempts, plugin, torrent
         )
         if step is None:
             return None
@@ -78,7 +93,11 @@ class RecoveryEngine:
     # --- ladder logic ---------------------------------------------------------
 
     def _next_step(
-        self, ailment, attempts: dict[str, dict[str, int]], plugin: TrackerPlugin | None
+        self,
+        ailment,
+        attempts: dict[str, dict[str, int]],
+        plugin: TrackerPlugin | None,
+        torrent: Torrent | None = None,
     ) -> ActionKind | None:
         now = time.time()
         enabled = self._enabled_steps()
@@ -89,6 +108,8 @@ class RecoveryEngine:
             if step not in enabled:
                 continue
             if not self._capability_ok(step, plugin):
+                continue
+            if torrent is not None and not _applicable(step, torrent):
                 continue
 
             record = attempts.get(step, {"count": 0, "last_at": 0})
