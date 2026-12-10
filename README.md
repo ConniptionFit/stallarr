@@ -211,6 +211,15 @@ services:
       - "8383:8383"
     volumes:
       - ./data:/config
+      # sqlite lives in /data, off /config, because SQLite cannot lock files on
+      # a network share. Without this named volume Docker makes an anonymous
+      # one, and `docker compose down` followed by `up` starts with an empty
+      # database: history, attempt counts, the seeding ledger and the deletion
+      # soak clock are all lost.
+      - stallarr-db:/data
+
+volumes:
+  stallarr-db:
 ```
 
 ```bash

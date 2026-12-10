@@ -36,7 +36,7 @@ from .recovery.redownload import attempt_key as redownload_key
 from .stats import download_headroom, library_stats, problems_by_ailment
 from .trackers import TrackerRouter, load_plugins
 from .trackers.base import Capability, TrackerError
-from .utils import normalise_release
+from .utils import normalise_release, redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -185,6 +185,18 @@ class StallarrService:
             log.error("torrent client unavailable: %s", exc)
 
         await self.refresh_tracker_status()
+
+    async def _notify(self, send, *args) -> None:
+        """Call a notifier method without letting it end the scan.
+
+        A bad webhook URL or an unencodable token raises something that is not
+        an httpx.HTTPError; left alone it escapes from inside the repair loop
+        and every later torrent goes unrepaired, every scan.
+        """
+        try:
+            await send(*args)
+        except Exception as exc:  # noqa: BLE001 - a notification must never stop a scan
+            log.warning("notification failed: %s", redact_secrets(str(exc)))
 
     async def reload(self, *, sync_prowlarr: bool = True) -> None:
         """Apply a saved config change without restarting the process.
@@ -464,9 +476,9 @@ class StallarrService:
         was_owed = bool(self.seeding_report)
         self.seeding_report = self._seeding_report(requirements, matched_requirements, recovered)
         if self.seeding_report:
-            await self.notifier.seeding_digest(self.seeding_report)
+            await self._notify(self.notifier.seeding_digest, self.seeding_report)
         elif was_owed:
-            await self.notifier.seeding_cleared()
+            await self._notify(self.notifier.seeding_cleared)
 
         # Before repairs: a torrent the site has deleted has nothing to repair,
         # and escalating it first would tag and alert on something about to go.
@@ -483,7 +495,7 @@ class StallarrService:
         diagnoses.sort(key=lambda d: d.severity, reverse=True)
         for diagnosis in diagnoses:
             result = await self._handle(diagnosis, summary)
-            await self.notifier.alert(diagnosis, result)
+            await self._notify(self.notifier.alert, diagnosis, result)
 
         summary.finished_at = time.time()
         self.last_scan = summary
@@ -781,7 +793,7 @@ class StallarrService:
                 ailment=str(Ailment.UNREGISTERED),
                 result=result,
             )
-            await self.notifier.alert(diagnosis, result)
+            await self._notify(self.notifier.alert, diagnosis, result)
         if gone:
             log.warning(
                 "deleted %d unregistered torrent(s)%s",
@@ -821,7 +833,7 @@ class StallarrService:
                 ailment=str(Ailment.STALLED_DOWNLOAD),
                 result=result,
             )
-            await self.notifier.alert(diagnosis, result)
+            await self._notify(self.notifier.alert, diagnosis, result)
         if outcome.purged:
             log.warning("removed %d dead download(s) that owed nothing", len(outcome.purged))
         return outcome.purged
@@ -938,6 +950,8 @@ class StallarrService:
                 "duration": round(self.last_scan.duration, 2),
             },
             "scan_interval_minutes": self.cfg.scan_interval_minutes,
+            # Set when config.json could not be parsed and was left untouched.
+            "config_error": config_module.LOAD_ERROR,
             "recovery": {
                 "enabled": self.cfg.recovery.enabled,
                 "dry_run": self.cfg.recovery.dry_run,

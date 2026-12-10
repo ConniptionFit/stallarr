@@ -167,7 +167,7 @@ class Notifier:
             resp = await self._client.post(self.cfg.discord_webhook_url, json={"embeds": [embed]})
             if resp.status_code >= 400:
                 log.warning("discord webhook returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("discord webhook failed: %s", redact_secrets(str(exc)))
 
     async def _telegram(self, title: str, fields: dict[str, str]) -> None:
@@ -184,7 +184,7 @@ class Notifier:
             resp = await self._client.post(url, json=payload)
             if resp.status_code >= 400:
                 log.warning("telegram send returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("telegram send failed: %s", redact_secrets(str(exc)))
 
     async def _ntfy(self, title: str, fields: dict[str, str], severity: Severity) -> None:
@@ -211,7 +211,7 @@ class Notifier:
             resp = await self._client.post(endpoint, json=body, headers=self._ntfy_auth())
             if resp.status_code >= 400:
                 log.warning("ntfy publish returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("ntfy publish failed: %s", redact_secrets(str(exc)))
 
     def _ntfy_auth(self) -> dict[str, str]:

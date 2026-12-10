@@ -235,6 +235,11 @@ async function refreshOnce() {
     const status = await api('/status');
     state.issues = status.issues || [];
     $('#dry-run-pill').hidden = !status.recovery.dry_run;
+    const configBanner = $('#config-error-banner');
+    configBanner.hidden = !status.config_error;
+    configBanner.textContent = status.config_error
+      ? `Settings file not loaded: ${status.config_error}. Fix or restore the file (a config.json.bak may exist) and restart. Nothing will be saved until then.`
+      : '';
 
     // Rebuilding the dashboard's tables while another tab is showing is pure
     // DOM churn: clicking back to it calls refresh() first anyway.
@@ -1976,14 +1981,27 @@ async function saveConfig(patch) {
 
 $('#save-settings').addEventListener('click', async () => {
   const patch = {};
+  const emptied = [];
   $$('#settings-form [data-path]').forEach((el) => {
+    el.classList.remove('invalid');
+    el.removeAttribute('aria-invalid');
     // Env-pinned fields are rendered disabled. Sending them would bake the env
     // value into config.json, so it would linger after the var was removed.
     if (el.disabled) return;
     const path = el.dataset.path;
     if (el.type === 'checkbox') return put(patch, path, el.checked);
     if (el.tagName === 'SELECT') return put(patch, path, el.value);
-    if (el.dataset.kind === 'number') return put(patch, path, Number(el.value));
+    if (el.dataset.kind === 'number') {
+      // Number('') is 0, and 0 can wipe history or escalate every torrent.
+      // An emptied box is refused, never sent as 0.
+      if (el.value.trim() === '' || !Number.isFinite(Number(el.value))) {
+        el.classList.add('invalid');
+        el.setAttribute('aria-invalid', 'true');
+        emptied.push(el.closest('.field')?.querySelector('label')?.textContent?.trim() || path);
+        return undefined;
+      }
+      return put(patch, path, Number(el.value));
+    }
     if (el.dataset.kind === 'list') {
       return put(patch, path, el.value.split(',').map((s) => s.trim()).filter(Boolean));
     }
@@ -1993,6 +2011,11 @@ $('#save-settings').addEventListener('click', async () => {
     }
     return put(patch, path, el.value);
   });
+
+  if (emptied.length) {
+    toast(`Not saved: enter a number for ${emptied.join(', ')}`, 'bad');
+    return;
+  }
 
   try {
     const res = await saveConfig(patch);

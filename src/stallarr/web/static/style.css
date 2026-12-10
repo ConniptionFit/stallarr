@@ -115,6 +115,7 @@ input, select, textarea {
   border: 1px solid var(--glass-border); border-radius: 9px; padding: 8px 11px; width: 100%;
 }
 input:focus, select:focus { outline: none; border-color: var(--accent); }
+input.invalid, select.invalid { border-color: var(--crit); }
 input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 label.inline { display: inline-flex; align-items: center; gap: 7px; }
 

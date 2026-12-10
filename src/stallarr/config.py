@@ -12,9 +12,12 @@ can show those fields as read-only instead of pretending the edit took.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
+import shutil
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,24 @@ CONFIG_PATH = DATA_DIR / "config.json"
 _lock = threading.Lock()
 
 
+_LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
+
+log = logging.getLogger(__name__)
+
+
+class ConfigUnreadable(RuntimeError):
+    """config.json exists but could not be read. Never answered with defaults."""
+
+
+class ConfigReadOnly(RuntimeError):
+    """config.json is malformed and was left alone; saving would overwrite it."""
+
+
+#: Set when config.json parsed badly. While set, the process runs on defaults
+#: with recovery off and refuses to write, so the user's file is never replaced.
+LOAD_ERROR: str | None = None
+
+
 class QbitConfig(BaseModel):
     url: str = "http://localhost:8080"
     username: str = ""
@@ -41,15 +62,15 @@ class RuleConfig(BaseModel):
     """Thresholds that decide when a torrent counts as sick."""
 
     #: A downloading torrent with no progress for this long is stalled.
-    stalled_download_minutes: int = 45
+    stalled_download_minutes: int = Field(45, ge=1)
     #: A seeding torrent with zero peers and no upload for this long is stalled.
-    stalled_upload_minutes: int = 240
+    stalled_upload_minutes: int = Field(240, ge=1)
     #: Grace period after a torrent is added before any rule can fire.
-    new_torrent_grace_minutes: int = 15
+    new_torrent_grace_minutes: int = Field(15, ge=0)
     #: Torrents whose last announce is older than this are "not announcing".
-    announce_timeout_minutes: int = 60
+    announce_timeout_minutes: int = Field(60, ge=1)
     #: Warn when seed time is within this fraction of the tracker's requirement.
-    hnr_margin: float = 0.15
+    hnr_margin: float = Field(0.15, ge=0, le=1)
     #: Only inspect these categories (empty = all).
     only_categories: list[str] = Field(default_factory=list)
     ignore_categories: list[str] = Field(default_factory=list)
@@ -62,11 +83,11 @@ class RuleConfig(BaseModel):
     #: deletes one later — the usual fate of a single episode once a season pack
     #: lands — would go unnoticed, and the torrent would sit in Open Issues under
     #: whatever it was last diagnosed with. 0 disables the re-check.
-    recheck_escalated_days: int = 7
+    recheck_escalated_days: int = Field(7, ge=0)
     #: Ceiling on those re-checks per scan. The age gate above is the real
     #: limiter; this one stops the first scan after a restart from looking up
     #: every escalated torrent at once.
-    recheck_escalated_max_per_scan: int = 5
+    recheck_escalated_max_per_scan: int = Field(5, ge=0)
     #: Treat any paused torrent as a fault. Off by default so stallarr does not
     #: fight you over torrents you paused on purpose; it always acts on pauses
     #: it caused itself.
@@ -102,9 +123,9 @@ class RecoveryConfig(BaseModel):
         }
     )
     #: How many times a step may run before we escalate to the next rung.
-    max_attempts_per_step: int = 3
+    max_attempts_per_step: int = Field(3, ge=1)
     #: Seconds to wait between pause and resume in the TOGGLE step.
-    toggle_pause_seconds: int = 10
+    toggle_pause_seconds: int = Field(10, ge=0)
     #: Tag applied to torrents stallarr has given up on.
     escalation_tag: str = "stallarr:needs-help"
     #: Tag applied while a torrent is under active repair.
@@ -125,7 +146,7 @@ class RecoveryConfig(BaseModel):
     #: Ceiling per scan. A tracker layout change that broke name matching would
     #: make every requirement look unmatched; this is what stops that turning
     #: into a bulk download.
-    redownload_max_per_scan: int = 3
+    redownload_max_per_scan: int = Field(3, ge=0)
     #: Category for re-added torrents. With `redownload_use_auto_tmm` on, this
     #: also decides where they land — set it to the category the originals used
     #: and qBittorrent will find the existing files instead of downloading again.
@@ -148,10 +169,10 @@ class RecoveryConfig(BaseModel):
     #: before it can be deleted. This is the main defence against a tracker API
     #: having a bad minute: an empty search result reads exactly like "deleted",
     #: and without a soak period one bad answer would erase a library.
-    delete_min_age_hours: int = 24
+    delete_min_age_hours: int = Field(24, ge=1)
     #: Ceiling on deletions per scan, so a fault that survives the soak period
     #: still costs a handful of torrents rather than all of them.
-    delete_max_per_scan: int = 5
+    delete_max_per_scan: int = Field(5, ge=0)
     #: Refuse to delete anything for a tracker when more than this fraction of
     #: its torrents are unregistered. Deliberately loose, because of what the
     #: two cases actually look like: a tracker whose lookup is broken answers
@@ -160,7 +181,7 @@ class RecoveryConfig(BaseModel):
     #: to 0.3 and is telling the truth. A threshold set down in that second
     #: range never fires on the fault it exists for and constantly fires on
     #: healthy libraries, which is how a safety rail ends up switched off.
-    delete_max_tracker_fraction: float = 0.50
+    delete_max_tracker_fraction: float = Field(0.50, ge=0, le=1)
     #: Keep each torrent's .torrent file before deleting it. The data is still
     #: gone, but re-adding is then a file away instead of a re-download from a
     #: tracker that may no longer have it — which matters precisely in the case
@@ -181,7 +202,7 @@ class RecoveryConfig(BaseModel):
     #: How long a download must have moved no data at all before it counts as
     #: dead rather than slow. Measured from the client's own last-activity
     #: stamp, so it survives a stallarr restart.
-    stalled_dead_hours: int = 12
+    stalled_dead_hours: int = Field(12, ge=1)
     #: Tell Sonarr/Radarr to blocklist a dead release and search for another.
     #: Needs at least one entry under `arr`. The *arr is always told to leave
     #: the torrent in the client; removing it is the separate switch below.
@@ -197,11 +218,11 @@ class RecoveryConfig(BaseModel):
     #: nothing", as a percent of its size. 0 means only torrents that received
     #: no data at all. Raise it per tracker (`trackers.<id>.hnr_free_download_pct`)
     #: to match a site's published hit-and-run buffer, not globally.
-    stalled_purge_max_downloaded_pct: float = 0.0
+    stalled_purge_max_downloaded_pct: float = Field(0.0, ge=0, le=100)
     #: Ceiling on dead downloads acted on per scan (re-grabs and removals
     #: together). A connection fault that defeats the other checks still costs
     #: a handful rather than the whole queue.
-    stalled_max_per_scan: int = 5
+    stalled_max_per_scan: int = Field(5, ge=0)
 
 
 class TrackerConfig(BaseModel):
@@ -228,10 +249,10 @@ class TrackerConfig(BaseModel):
     #: Warn when the account ratio on this tracker falls to or below this.
     #: Per-tracker rather than global because the number that matters is the
     #: site's own requirement, and those differ. 0 disables the check.
-    min_ratio: float = 0.0
+    min_ratio: float = Field(0.0, ge=0)
     #: Warn when hit-and-run count reaches this. Most sites allow a couple
     #: before acting, so the useful alarm is "approaching", not "any at all".
-    max_hit_and_runs: int = 0
+    max_hit_and_runs: int = Field(0, ge=0)
     #: Let stallarr remove dead downloads from this tracker when nothing is
     #: owed on them. A per-site veto on top of `recovery.stalled_purge`, for a
     #: site whose rules you would rather not reason about.
@@ -240,7 +261,7 @@ class TrackerConfig(BaseModel):
     #: can count, as a percent of its size. Blank uses
     #: `recovery.stalled_purge_max_downloaded_pct`. Take it from the site's own
     #: rules page; many UNIT3D sites publish a small buffer.
-    hnr_free_download_pct: float | None = None
+    hnr_free_download_pct: float | None = Field(default=None, ge=0, le=100)
     options: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("hnr_free_download_pct", mode="before")
@@ -310,7 +331,7 @@ class ProwlarrConfig(BaseModel):
     auto_sync: bool = False
     #: Floored at MIN_PROWLARR_SYNC_MINUTES. Each run is one Prowlarr call plus
     #: one probe per site not yet confirmed as UNIT3D.
-    sync_interval_minutes: int = 60
+    sync_interval_minutes: int = Field(60, ge=1)
 
 
 #: Probing unconfirmed sites is a request to a private tracker per run, so the
@@ -340,14 +361,14 @@ class NotifyConfig(BaseModel):
     #: again when the list of torrents actually changes.
     seeding_digest_enabled: bool = True
     #: Only notify at or above this severity (2 = WARNING, 3 = CRITICAL).
-    min_severity: int = 3
+    min_severity: int = Field(3, ge=1, le=3)
     #: Suppress repeat alerts for the same torrent+ailment for this long.
-    dedupe_hours: int = 12
+    dedupe_hours: int = Field(12, ge=1)
 
 
 class WebConfig(BaseModel):
     host: str = "0.0.0.0"
-    port: int = 8383
+    port: int = Field(8383, ge=1, le=65535)
     #: Blank disables password login. With SSO configured that is the normal
     #: state; with neither set, the API is open.
     password: str = ""
@@ -389,16 +410,16 @@ class DiscoveryWeights(BaseModel):
     """Knobs on the ratio builder's score. See `discovery/score.py`."""
 
     #: Weight on leechers / (seeders + 1): demand right now.
-    demand: float = 1.0
+    demand: float = Field(1.0, ge=0)
     #: Weight on snatches per day: demand that keeps arriving, the long-tail
     #: signal.
-    velocity: float = 1.0
+    velocity: float = Field(1.0, ge=0)
     #: How much a paid (non-freeleech) download divides the score by. 1.0
     #: halves a full-price torrent against an otherwise identical freeleech one.
-    paid_penalty: float = 1.0
+    paid_penalty: float = Field(1.0, ge=0)
     #: Above this many seeders a home connection is rarely picked by leechers,
     #: so the score falls off in proportion.
-    crowded_seeders: int = 50
+    crowded_seeders: int = Field(50, ge=0)
 
 
 class DiscoveryConfig(BaseModel):
@@ -414,27 +435,27 @@ class DiscoveryConfig(BaseModel):
     #: separate decision about that site's rules.
     trackers: list[str] = Field(default_factory=list)
     #: Minutes between browse runs. Each run is one request per tracker.
-    interval_minutes: int = 60
+    interval_minutes: int = Field(60, ge=1)
     #: How many ranked candidates to keep for the Discover tab.
-    max_candidates: int = 50
+    max_candidates: int = Field(50, ge=1)
 
     # --- what counts as a candidate ---------------------------------------------
     #: Only torrents whose download costs no ratio. Unknown freeleech status is
     #: treated as "not freeleech" under this switch.
     freeleech_only: bool = True
-    min_size_gb: float = 0.0
+    min_size_gb: float = Field(0.0, ge=0)
     #: 0 = no upper bound.
-    max_size_gb: float = 100.0
+    max_size_gb: float = Field(100.0, ge=0)
 
     # --- grabbing ----------------------------------------------------------------
     #: Total size the ratio builder may occupy, counted over torrents in
     #: `category`. 0 refuses every grab: there is no safe default for how much
     #: of someone's disk to fill.
-    max_disk_gb: float = 0.0
+    max_disk_gb: float = Field(0.0, ge=0)
     #: Never let a grab take free space below this.
-    min_free_gb: float = 50.0
+    min_free_gb: float = Field(50.0, ge=0)
     #: Per tracker, per rolling 24 hours.
-    max_grabs_per_day: int = 5
+    max_grabs_per_day: int = Field(5, ge=0)
     #: qBittorrent category for grabs. Keeping them in their own category is
     #: what keeps *arr "remove completed" (which only touches its own
     #: categories) away from them, and what the disk budget counts.
@@ -456,9 +477,18 @@ class DiscoveryConfig(BaseModel):
 
 
 class Config(BaseModel):
-    scan_interval_minutes: int = 10
+    scan_interval_minutes: int = Field(10, ge=1)
     log_level: str = "INFO"
-    history_retention_days: int = 30
+
+    @field_validator("log_level")
+    @classmethod
+    def _known_log_level(cls, value: str) -> str:
+        name = str(value).strip().upper()
+        if name not in _LOG_LEVELS:
+            raise ValueError(f"log_level must be one of {', '.join(_LOG_LEVELS)}")
+        return name
+
+    history_retention_days: int = Field(30, ge=1)
     qbittorrent: QbitConfig = Field(default_factory=QbitConfig)
     rules: RuleConfig = Field(default_factory=RuleConfig)
     recovery: RecoveryConfig = Field(default_factory=RecoveryConfig)
@@ -470,6 +500,31 @@ class Config(BaseModel):
     arr: dict[str, ArrConfig] = Field(default_factory=dict)
     #: Keyed by tracker plugin id, e.g. "iptorrents", "darkpeers".
     trackers: dict[str, TrackerConfig] = Field(default_factory=dict)
+
+
+def url_problems(cfg: Config) -> list[str]:
+    """Settings URLs that cannot work. Checked when saving from the UI only:
+    an existing file with a bad value must still load."""
+    from urllib.parse import urlsplit
+
+    checks = {
+        "notify.discord_webhook_url": cfg.notify.discord_webhook_url,
+        "notify.ntfy_url": cfg.notify.ntfy_url,
+        "qbittorrent.url": cfg.qbittorrent.url,
+    }
+    problems = []
+    for path, value in checks.items():
+        if not value:
+            continue
+        try:
+            url = urlsplit(value)
+            host = url.hostname
+        except ValueError:
+            problems.append(f"{path} is not a valid URL")
+            continue
+        if url.scheme not in ("http", "https") or not host:
+            problems.append(f"{path} must start with http:// or https:// and name a host")
+    return problems
 
 
 #: env var suffix -> dotted config path
@@ -576,21 +631,92 @@ def env_pinned_paths() -> dict[str, str]:
     return {dotted: name for dotted, name, _value in _env_assignments()}
 
 
+def _read_file() -> dict:
+    """Read config.json. Retries a transient OSError (network shares), then
+    raises ConfigUnreadable. A JSON error raises json.JSONDecodeError. Never
+    renames or rewrites the file."""
+    last: OSError | None = None
+    for attempt in range(3):
+        try:
+            return json.loads(CONFIG_PATH.read_text("utf-8"))
+        except OSError as exc:
+            last = exc
+            time.sleep(0.2 * (attempt + 1))
+    raise ConfigUnreadable(f"cannot read {CONFIG_PATH}: {last}")
+
+
+def _validate_clamping(data: dict) -> Config:
+    """Validate, clamping out-of-range numbers instead of refusing to start.
+
+    A bound added after a value was saved must not turn an upgrade into an
+    outage: clamp, warn, and let Settings show the new value.
+    """
+    from pydantic import ValidationError
+
+    for _ in range(50):
+        try:
+            return Config.model_validate(data)
+        except ValidationError as exc:
+            fixed = False
+            for err in exc.errors():
+                kind = err.get("type")
+                ctx = err.get("ctx") or {}
+                if kind == "greater_than_equal":
+                    bound = ctx.get("ge")
+                elif kind == "less_than_equal":
+                    bound = ctx.get("le")
+                else:
+                    continue
+                if _set_path(data, err["loc"], bound):
+                    log.warning("config %s is out of range; using %s", ".".join(map(str, err["loc"])), bound)
+                    fixed = True
+            if not fixed:
+                raise
+    return Config.model_validate(data)
+
+
+def _set_path(data: dict, loc: tuple, value: Any) -> bool:
+    cursor: Any = data
+    for part in loc[:-1]:
+        if not isinstance(cursor, dict) or part not in cursor:
+            return False
+        cursor = cursor[part]
+    if isinstance(cursor, dict) and loc[-1] in cursor:
+        cursor[loc[-1]] = value
+        return True
+    return False
+
+
 def load() -> Config:
+    global LOAD_ERROR
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     data: dict = {}
+    LOAD_ERROR = None
     if CONFIG_PATH.exists():
         try:
-            data = json.loads(CONFIG_PATH.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError):
-            backup = CONFIG_PATH.with_suffix(".json.corrupt")
-            try:
-                CONFIG_PATH.replace(backup)
-            except OSError:
-                pass
-            data = {}
+            data = _read_file()
+        except json.JSONDecodeError as exc:
+            # Keep the file exactly as it is. Run on defaults, switched off,
+            # and refuse to write until the file is fixed (see save()).
+            LOAD_ERROR = f"{CONFIG_PATH.name} is not valid JSON ({exc}); running with recovery off and saving disabled"
+            log.error(LOAD_ERROR)
+            cfg = Config()
+            cfg.recovery.enabled = False
+            cfg.recovery.dry_run = True
+            cfg.discovery.enabled = False
+            if not cfg.web.session_secret:
+                cfg.web.session_secret = secrets.token_hex(32)
+            return cfg
+        if not isinstance(data, dict):
+            LOAD_ERROR = f"{CONFIG_PATH.name} is not a JSON object; running with recovery off and saving disabled"
+            log.error(LOAD_ERROR)
+            cfg = Config()
+            cfg.recovery.enabled = False
+            cfg.discovery.enabled = False
+            cfg.web.session_secret = secrets.token_hex(32)
+            return cfg
 
-    cfg = Config.model_validate(_apply_env(data))
+    cfg = _validate_clamping(_apply_env(data))
     dirty = _migrate_ladder(cfg)
     if not cfg.web.session_secret:
         cfg.web.session_secret = secrets.token_hex(32)
@@ -628,10 +754,48 @@ def _migrate_ladder(cfg: Config) -> bool:
     return True
 
 
+def _pin_to_previous(payload: dict) -> dict:
+    """E-32: an env-pinned value is never written to the file. Keep whatever
+    the file held before (or nothing) for every pinned path."""
+    pinned = env_pinned_paths()
+    if not pinned:
+        return payload
+    try:
+        previous = json.loads(CONFIG_PATH.read_text("utf-8")) if CONFIG_PATH.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        previous = {}
+    for dotted in pinned:
+        parts = dotted.split(".")
+        old: Any = previous
+        for part in parts:
+            old = old.get(part) if isinstance(old, dict) else None
+        cursor = payload
+        for part in parts[:-1]:
+            cursor = cursor.get(part) if isinstance(cursor, dict) else None
+            if cursor is None:
+                break
+        if not isinstance(cursor, dict):
+            continue
+        if old is None:
+            cursor.pop(parts[-1], None)
+        else:
+            cursor[parts[-1]] = old
+    return payload
+
+
 def save(cfg: Config) -> None:
+    if LOAD_ERROR:
+        raise ConfigReadOnly(LOAD_ERROR)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(cfg.model_dump(mode="json"), indent=2)
     with _lock:
+        payload = json.dumps(_pin_to_previous(cfg.model_dump(mode="json")), indent=2)
+        if CONFIG_PATH.exists():
+            try:
+                shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_suffix(".json.bak"))
+            except OSError as exc:
+                log.warning("could not write config backup: %s", exc)
         tmp = CONFIG_PATH.with_suffix(".json.tmp")
-        tmp.write_text(payload, "utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
         tmp.replace(CONFIG_PATH)

@@ -330,6 +330,15 @@ Unknown is never zero in `TrackerListing`: a missing `free` reads as "not
 freeleech" (excluded under `freeleech_only`), a missing `leechers` as no demand
 credit, a missing `size` as ineligible (the disk budget cannot be checked).
 
+**An unreadable config is never replaced.** `config.load()` retries a transient
+`OSError` (config often lives on a network share) and then raises
+`ConfigUnreadable`; a JSON error keeps the file untouched, runs on defaults with
+recovery off, sets `config.LOAD_ERROR` (shown as a dashboard banner) and makes
+`save()` raise `ConfigReadOnly`. Every save keeps `config.json.bak`, writes mode
+0600, and writes the file's previous value for env-pinned paths so an env-only
+secret never lands in the file. Numeric settings have `Field(ge=..., le=...)`
+bounds; `load()` clamps an old out-of-range value instead of refusing to start.
+
 **Env vars beat the config file, so the UI must say so.** `config.load()`
 reapplies `STALLARR_*` over anything saved, which means a pinned field accepts
 an edit in the browser and then silently reverts. `config.env_pinned_paths()`
