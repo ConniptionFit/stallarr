@@ -57,23 +57,20 @@
   </header>
 
   <div id="conn-chip" class="glass card danger-card" role="status" hidden></div>
-  <nav class="tabs">
-    <button class="tab active" data-tab="dashboard" aria-selected="true">Home</button>
-    <button class="tab" data-tab="torrents" aria-selected="false" tabindex="-1">Torrents</button>
-    <button class="tab" data-tab="history" aria-selected="false" tabindex="-1">History</button>
-    <button class="tab" data-tab="deletions" aria-selected="false" tabindex="-1">Deleted</button>
-    <button class="tab" data-tab="trackers" aria-selected="false" tabindex="-1">Trackers</button>
-    <button class="tab" data-tab="seeding" aria-selected="false" tabindex="-1">Seeding</button>
-    <button class="tab" data-tab="discover" aria-selected="false" tabindex="-1">Discover</button>
-    <button class="tab" data-tab="settings" aria-selected="false" tabindex="-1">Settings</button>
-    <button class="tab" data-tab="logs" aria-selected="false" tabindex="-1">Logs</button>
-  </nav>
-
   <div class="glass card danger-card" id="config-error-banner" role="alert" hidden></div>
   <div class="glass card danger-card" id="open-banner" role="alert" hidden>
     No password or single sign-on is set. Anyone who can reach this port can read and change everything, including your tracker keys. Set a password under Settings, Web.
   </div>
   <div class="glass card" id="connection-banner" role="status" hidden></div>
+  <nav class="tabs" aria-label="Sections">
+    <button class="tab active" data-section="dashboard" aria-selected="true"><svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg><span>Home</span></button>
+    <button class="tab" data-section="library" aria-selected="false" tabindex="-1"><svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>Library</span></button>
+    <button class="tab" data-section="trackers" aria-selected="false" tabindex="-1"><svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Trackers</span></button>
+    <button class="tab" data-section="activity" aria-selected="false" tabindex="-1"><svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Activity</span></button>
+    <button class="tab" data-section="settings" aria-selected="false" tabindex="-1"><svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span>Settings</span></button>
+  </nav>
+  <nav class="subtabs" id="subtabs" aria-label="Views" hidden></nav>
+
 
   <main>
     <!-- Dashboard -->
@@ -108,7 +105,7 @@
       <div class="glass card" id="home-recent" hidden>
         <div class="card-head">
           <h2>What stallarr did lately</h2>
-          <a href="#history" class="muted" data-goto="history">All activity</a>
+          <a href="#/history" class="muted">All activity</a>
         </div>
         <ul class="home-recent" id="home-recent-list"></ul>
       </div>
