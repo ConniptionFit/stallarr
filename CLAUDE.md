@@ -36,10 +36,10 @@ src/stallarr/
   web/static/js/      classic scripts sharing one global scope, loaded in index.html's
                       order: core.js (state, helpers) first, boot.js last; theme.js
                       loads in <head> so the light theme never flashes dark
-scripts/demo_qbit.py  fake qBittorrent with a seeded library, for UI work and screenshots
   web/oidc.py         OIDC code flow;  web/metrics.py  hand-rolled Prometheus gauges
 assets/               icon sources (stallarr.svg, stallarr-mark.svg), avatar and
                       social-preview PNGs, LICENSE-lucide
+scripts/demo_qbit.py  fake qBittorrent with a seeded library, for UI work and screenshots
 ```
 
 **Two remotes, one source of truth.** GitHub (`ConniptionFit/stallarr`) is where
