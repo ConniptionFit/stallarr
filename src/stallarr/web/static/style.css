@@ -166,6 +166,7 @@ main { padding: 16px 20px 48px; }
    under the title rather than push the card wider. */
 .card-head > .muted { min-width: 0; overflow-wrap: anywhere; }
 .filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filters select { width: auto; min-width: 0; max-width: 100%; }
 .card-foot { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
 
 /* --- controls ---------------------------------------------------------- */
@@ -414,7 +415,7 @@ td.name a:hover { border-bottom-color: currentColor; }
 .drawer.hidden { display: none; }
 .drawer-panel {
   width: min(560px, 100%); height: 100%; overflow-y: auto; border-radius: 0;
-  padding: 20px; animation: slide .16s ease-out;
+  padding: 20px; animation: slide .16s ease-out; background: var(--panel);
 }
 .drawer-panel h3 { margin: 18px 0 8px; font-size: 13px; color: var(--label); }
 .detail { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; margin: 0; }
@@ -499,3 +500,46 @@ table.queue th:nth-child(2) { width: 11%; }
 table.queue th:nth-child(3) { width: 33%; }
 table.queue th:nth-child(4) { width: 24%; }
 table.queue td.name a { overflow-wrap: anywhere; }
+
+/* --- navigation -------------------------------------------------------- */
+.tab { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; }
+.tab-icon { width: 18px; height: 18px; flex: none; }
+.subtabs { display: flex; gap: 4px; padding: 12px 20px 0; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: 0 20px; padding-left: 0; padding-right: 0; }
+.subtab {
+  background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+  color: var(--muted); padding: 8px 12px; font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.subtab:hover { color: var(--text); background: transparent; }
+.subtab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+/* Phones: the five sections become a bar along the bottom of the screen,
+   where a thumb reaches them, instead of wrapping into three rows. */
+@media (max-width: 640px) {
+  .tabs {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; margin: 0; gap: 0;
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom)); flex-wrap: nowrap;
+    background: var(--panel); border-top: 1px solid var(--glass-border);
+  }
+  .tab {
+    flex: 1; flex-direction: column; gap: 2px; min-height: 52px; padding: 6px 0;
+    font-size: 11px; border-radius: 8px; justify-content: center;
+  }
+  .tab.active { border-color: transparent; }
+  main { padding-bottom: 96px; }
+  #subtitle { display: none; }
+  .subtabs { margin: 0 12px; }
+}
+/* Instance-wide notices sit between the header and the navigation, aligned
+   with both, rather than touching the window edges. */
+#conn-chip, #config-error-banner, #open-banner, #connection-banner { margin: 14px 20px 0; }
+@media (max-width: 640px) {
+  #conn-chip, #config-error-banner, #open-banner, #connection-banner { margin: 12px 12px 0; font-size: 13px; }
+}
+/* Torrent detail panel: what is wrong first, then what was tried. */
+.drawer-status { border: 1px solid var(--glass-border); border-radius: 10px; padding: 12px 14px; margin: 4px 0 6px; line-height: 1.5; overflow-wrap: anywhere; }
+.drawer-status.bad { background: var(--crit-bg); border-color: var(--crit-border); }
+.drawer-status.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+.drawer-status.ok { background: var(--ok-bg); border-color: var(--ok-border); }
+.drawer-history { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.drawer-more { margin-top: 18px; }
+.drawer-more > summary { cursor: pointer; color: var(--label); font-size: 13px; margin-bottom: 8px; }
