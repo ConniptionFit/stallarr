@@ -222,3 +222,14 @@ def test_a_plain_pause_is_still_reported_as_a_pause(rules):
 
     finding = next(f for f in diagnosis.findings if f.ailment is Ailment.UNEXPECTEDLY_PAUSED)
     assert finding.detail == "paused (stoppedUP)"
+
+
+def test_a_torrent_whose_tracker_list_could_not_be_read_is_skipped(rules):
+    """Q-06: an empty list from a failed call must not diagnose as healthy."""
+    from conftest import make_torrent
+
+    from stallarr.diagnosis.rules import should_skip
+
+    torrent = make_torrent(trackers=[])
+    torrent.trackers_known = False
+    assert should_skip(torrent, rules, set()) == "tracker list unavailable this scan"

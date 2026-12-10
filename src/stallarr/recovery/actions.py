@@ -147,25 +147,99 @@ async def replace_torrent(
             f"refusing to re-add: downloaded infohash {fresh_hash} != {torrent.infohash}",
         )
 
-    await client.delete(torrent.infohash, delete_files=False)
+    # Export what the client holds now, so a failure can put it back as it was.
     try:
-        await client.add_torrent_file(
-            data,
-            category=torrent.category,
-            tags=torrent.tags,
-            save_path=torrent.save_path,
-            skip_checking=False,
-            paused=False,
-        )
-    except ClientError as exc:
-        # The torrent is now out of the client but the data is untouched, so the
-        # operator can re-add it by hand. Make that unmistakable in the log.
+        backup = await client.export_torrent(torrent.infohash)
+    except (ClientError, AttributeError):
+        backup = data  # same infohash, checked above
+
+    where = torrent.save_path
+    await client.delete(torrent.infohash, delete_files=False)
+    if not await _wait_until(client, torrent.infohash, present=False):
         return ActionResult(
             ActionKind.REPLACE_TORRENT,
             False,
-            f"REMOVED FROM CLIENT BUT RE-ADD FAILED ({exc}) — data is intact at {torrent.save_path}",
+            "the client did not finish removing the torrent in time; nothing was re-added "
+            f"(data is intact at {where}). Check the client",
         )
-    return ActionResult(ActionKind.REPLACE_TORRENT, True, "re-added from a fresh .torrent, data kept")
+
+    add_kwargs = {
+        "category": torrent.category,
+        "tags": torrent.tags,
+        "save_path": torrent.save_path,
+        "skip_checking": False,
+        "paused": False,
+        # The data is already where the old torrent kept it, in its own layout.
+        "content_layout": "Original",
+    }
+    failure = ""
+    try:
+        await client.add_torrent_file(data, **add_kwargs)
+        if not await _wait_until(client, torrent.infohash, present=True):
+            failure = "the client accepted the add but the torrent never appeared"
+    except ClientError as exc:
+        failure = str(exc)
+
+    if failure:
+        # Put the exported copy back, then say plainly what happened.
+        try:
+            await client.add_torrent_file(backup, **add_kwargs)
+            restored = await _wait_until(client, torrent.infohash, present=True)
+        except ClientError:
+            restored = False
+        state = "the original was re-added" if restored else "RE-ADD ALSO FAILED, TORRENT IS OUT OF THE CLIENT"
+        return ActionResult(
+            ActionKind.REPLACE_TORRENT,
+            False,
+            f"replace failed ({failure}); {state}. Data is intact at {where}",
+        )
+
+    note = await _carry_over_limits(client, torrent)
+    return ActionResult(
+        ActionKind.REPLACE_TORRENT, True, "re-added from a fresh .torrent, data kept" + note
+    )
+
+
+#: How long to wait for qBittorrent's asynchronous removal and add to settle.
+_REPLACE_POLL_SECONDS = 30.0
+_REPLACE_POLL_INTERVAL = 1.0
+
+
+async def _wait_until(client: TorrentClient, infohash: str, *, present: bool) -> bool:
+    waited = 0.0
+    while True:
+        try:
+            found = await client.get_torrent(infohash) is not None
+        except ClientError:
+            found = not present
+        if found == present:
+            return True
+        if waited >= _REPLACE_POLL_SECONDS:
+            return False
+        await asyncio.sleep(_REPLACE_POLL_INTERVAL)
+        waited += _REPLACE_POLL_INTERVAL
+
+
+async def _carry_over_limits(client: TorrentClient, torrent: Torrent) -> str:
+    """Re-apply per-torrent share limits the old torrent had. Removing a torrent
+    loses them, and a limit the user set deliberately should survive a repair."""
+    explicit = (
+        torrent.ratio_limit not in (-2, -2.0),
+        torrent.seeding_time_limit != -2,
+        torrent.inactive_seeding_time_limit != -2,
+    )
+    if not any(explicit):
+        return ""
+    try:
+        await client.set_share_limits(
+            torrent.infohash,
+            ratio=torrent.ratio_limit if torrent.ratio_limit != -2 else None,
+            seeding_minutes=torrent.seeding_time_limit if torrent.seeding_time_limit != -2 else None,
+            inactive_minutes=torrent.inactive_seeding_time_limit,
+        )
+    except ClientError as exc:
+        return f"; WARNING: share limits were not restored ({exc})"
+    return "; share limits restored"
 
 
 async def escalate(

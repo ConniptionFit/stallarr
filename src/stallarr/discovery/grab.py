@@ -92,19 +92,37 @@ async def _fetch(plugin: TrackerPlugin, scored: Scored) -> bytes | None:
     return None
 
 
-async def _lift_limits(client: TorrentClient, infohash: str) -> str:
-    """Set every share limit to "never". Returns a note for the history row."""
-    for _ in range(_APPEAR_TRIES):
-        try:
-            if await client.get_torrent(infohash) is not None:
-                await client.set_share_limits(
-                    infohash, ratio=NO_LIMIT, seeding_minutes=NO_LIMIT, inactive_minutes=NO_LIMIT
-                )
-                return "share limits set to unlimited"
-        except ClientError as exc:
-            return f"share limits NOT set ({exc}); set them by hand"
-        await asyncio.sleep(_APPEAR_DELAY)
-    return "share limits NOT set (torrent did not appear in time); set them by hand"
+async def _wait_for(client: TorrentClient, infohash: str):
+    """The torrent as the client now holds it, or None if it never appears."""
+    for attempt in range(_APPEAR_TRIES):
+        found = await client.get_torrent(infohash)
+        if found is not None:
+            return found
+        if attempt < _APPEAR_TRIES - 1:
+            await asyncio.sleep(_APPEAR_DELAY)
+    return None
+
+
+def _is_unlimited(torrent) -> bool:
+    return (
+        torrent.ratio_limit == NO_LIMIT
+        and torrent.seeding_time_limit == NO_LIMIT
+        and torrent.inactive_seeding_time_limit == NO_LIMIT
+    )
+
+
+async def _confirm_limits(client: TorrentClient, torrent) -> str:
+    """Make sure the share limits are "never". The add already asked for it;
+    this only steps in when the client did not apply them. Returns a note."""
+    if _is_unlimited(torrent):
+        return "share limits set to unlimited"
+    try:
+        await client.set_share_limits(
+            torrent.infohash, ratio=NO_LIMIT, seeding_minutes=NO_LIMIT, inactive_minutes=NO_LIMIT
+        )
+    except ClientError as exc:
+        return f"WARNING: share limits NOT set ({exc}); set them by hand or a global limit may remove it"
+    return "share limits set to unlimited"
 
 
 async def grab(
@@ -166,9 +184,18 @@ async def grab(
             skip_checking=False,
             paused=False,
             use_auto_tmm=disc.use_auto_tmm,
+            unlimited_share=disc.unlimited_share_limits,
         )
+        # Up to qBittorrent 5.1 a rejected add can still answer 200. A grab is
+        # only real once the torrent is in the client: it counts against the
+        # daily cap and excludes the listing for good.
+        added = await _wait_for(client, infohash)
     except ClientError as exc:
         result = ActionResult(ActionKind.GRAB, False, f"client refused the torrent: {exc}")
+        await _log(listing, infohash, result)
+        return result
+    if added is None:
+        result = ActionResult(ActionKind.GRAB, False, "client did not add the torrent (it never appeared)")
         await _log(listing, infohash, result)
         return result
 
@@ -185,7 +212,7 @@ async def grab(
 
     notes = [f"added to {disc.category or 'no category'} ({human_bytes(listing.size or 0)})"]
     if disc.unlimited_share_limits:
-        notes.append(await _lift_limits(client, infohash))
+        notes.append(await _confirm_limits(client, added))
     result = ActionResult(ActionKind.GRAB, True, "; ".join(notes))
     await _log(listing, infohash, result)
     return result

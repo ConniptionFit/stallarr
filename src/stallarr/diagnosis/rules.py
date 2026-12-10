@@ -33,6 +33,8 @@ def should_skip(torrent: Torrent, rules: RuleConfig, ignored: set[str]) -> str |
     """Return a reason string if this torrent is out of scope, else None."""
     if torrent.infohash in ignored:
         return "manually ignored"
+    if not torrent.trackers_known:
+        return "tracker list unavailable this scan"
     if rules.only_categories and torrent.category not in rules.only_categories:
         return "category not in only_categories"
     if torrent.category in rules.ignore_categories:

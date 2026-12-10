@@ -452,3 +452,54 @@ async def test_an_unknown_tracker_reports_rather_than_raises():
     svc.cfg.discovery.trackers = ["notconfigured"]
     await svc.discovery.run()
     assert svc.discovery.status["notconfigured"]["ok"] is False
+
+
+# --- R-03 / R-04: a grab is real only once the torrent is in the client --------
+
+
+async def test_a_grab_the_client_never_added_is_not_recorded(monkeypatch):
+    monkeypatch.setattr(grab_module, "_APPEAR_DELAY", 0)
+
+    class SilentClient(GrabClient):
+        async def add_torrent_file(self, data, **kwargs):
+            self.calls.append(("add", kwargs))  # 200 "Fails." slipped through
+
+        async def get_torrent(self, infohash):
+            return None
+
+    result = await grab(SilentClient(), GrabPlugin(), score(listing(), DiscoveryConfig(), NOW), grab_cfg())
+
+    assert not result.ok and "never appeared" in result.message
+    assert await db.grabbed_keys() == set()
+
+
+async def test_a_refused_add_on_the_real_fake_records_nothing(monkeypatch):
+    from fake_qbit import FakeQbit
+
+    monkeypatch.setattr(grab_module, "_APPEAR_DELAY", 0)
+    fake = FakeQbit("5.1.4")
+    client = fake.client()
+    await client.connect()
+    fake.fail_next_add = True
+
+    result = await grab(client, GrabPlugin(), score(listing(torrent_id="777"), DiscoveryConfig(), NOW), grab_cfg())
+
+    assert not result.ok
+    assert ("faketracker", "777") not in await db.grabbed_keys()
+
+
+@pytest.mark.parametrize("version", ["4.6.7", "5.1.4", "5.2.3", "5.3.1"])
+async def test_protection_is_set_at_add_time_on_every_version(monkeypatch, version):
+    from fake_qbit import FakeQbit
+
+    monkeypatch.setattr(grab_module, "_APPEAR_DELAY", 0)
+    fake = FakeQbit(version)
+    client = fake.client()
+    await client.connect()
+
+    result = await grab(client, GrabPlugin(), score(listing(torrent_id="888"), DiscoveryConfig(), NOW), grab_cfg())
+
+    assert result.ok, result.message
+    assert fake.called("/torrents/setShareLimits") == []  # nothing left for 5.3 to reject
+    [held] = fake.torrents.values()
+    assert held["ratio_limit"] == held["seeding_time_limit"] == -1

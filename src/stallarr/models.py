@@ -93,12 +93,19 @@ class Torrent:
     #: guessing a value would silently rewrite a torrent's disposal policy.
     #: Empty on qBittorrent 4, which has no such field.
     share_limit_action: str = ""
+    #: qBittorrent 5.3 added a mode alongside the action and requires it on
+    #: every share-limit write. Echoed like the action; empty before 5.3.
+    share_limits_mode: str = ""
     category: str = ""
     tags: list[str] = field(default_factory=list)
     save_path: str = ""
     eta: int = 0
     availability: float = 0.0
     trackers: list[TrackerEntry] = field(default_factory=list)
+    #: False when the client's tracker list could not be read. An empty list is
+    #: then "unknown", not "no trackers": a sick torrent must not diagnose as
+    #: healthy (and be counted as recovered) because one request failed.
+    trackers_known: bool = True
 
     @property
     def is_complete(self) -> bool:

@@ -80,6 +80,9 @@ class QbittorrentClient:
             # Host may be on the WebUI bypass list; treat as already authorised.
             self._authed = True
             return
+        # A stale cookie from an expired session must not make a failed login
+        # look like a success: only a cookie set by *this* response counts.
+        self._client.cookies.clear()
         try:
             resp = await self._client.post(
                 "/auth/login",
@@ -91,12 +94,14 @@ class QbittorrentClient:
         body = resp.text.strip()
         if resp.status_code == 403:
             raise ClientError("qBittorrent refused the login (IP temporarily banned?)")
+        if resp.status_code == 401:
+            raise ClientError("qBittorrent login failed: wrong username or password (HTTP 401)")
 
-        # What success looks like depends on the version: 4.x answers 200 "Ok.",
-        # 5.2 answers 204 with no body. Both set the session cookie, and a wrong
-        # password answers 200 "Fails." with no cookie — so the cookie is the
-        # signal that actually holds across versions.
-        if self._has_session_cookie() or body == "Ok.":
+        # Up to 5.1 success is 200 "Ok." and a wrong password is 200 "Fails."
+        # with no cookie. From 5.2 success is 200 with an empty body and a wrong
+        # password is 401. Either way the session cookie is set by a successful
+        # response only, and the jar was emptied above.
+        if resp.status_code < 400 and (self._has_session_cookie() or body == "Ok."):
             self._authed = True
             return
 
@@ -130,6 +135,14 @@ class QbittorrentClient:
             raise ClientError(f"qBittorrent {path} -> HTTP {resp.status_code}: {resp.text[:200]}")
         return resp
 
+    @staticmethod
+    def _json(resp: httpx.Response, path: str) -> Any:
+        """Decode a JSON answer; a non-JSON 200 is a ClientError, not a crash."""
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise ClientError(f"qBittorrent {path} answered something other than JSON") from exc
+
     async def _get(self, path: str, params: dict | None = None) -> httpx.Response:
         return await self._request("GET", path, params=params)
 
@@ -160,14 +173,14 @@ class QbittorrentClient:
 
     async def list_torrents(self) -> list[Torrent]:
         resp = await self._get("/torrents/info")
-        raw_list = resp.json()
+        raw_list = self._json(resp, "/torrents/info")
         torrents = [self._parse(raw) for raw in raw_list]
         await self._attach_trackers(torrents)
         return torrents
 
     async def get_torrent(self, infohash: str) -> Torrent | None:
         resp = await self._get("/torrents/info", params={"hashes": infohash})
-        raw_list = resp.json()
+        raw_list = self._json(resp, "/torrents/info")
         if not raw_list:
             return None
         torrent = self._parse(raw_list[0])
@@ -183,6 +196,8 @@ class QbittorrentClient:
                 try:
                     torrent.trackers = await self.get_trackers(torrent.infohash)
                 except ClientError as exc:
+                    # Unknown, not empty: see Torrent.trackers_known.
+                    torrent.trackers_known = False
                     log.warning("tracker fetch failed for %s: %s", torrent.name, exc)
 
         await asyncio.gather(*(fetch(t) for t in torrents))
@@ -198,7 +213,7 @@ class QbittorrentClient:
                 num_seeds=int(raw.get("num_seeds", -1) or -1),
                 num_leeches=int(raw.get("num_leeches", -1) or -1),
             )
-            for raw in resp.json()
+            for raw in self._json(resp, "/torrents/trackers")
         ]
 
     @staticmethod
@@ -229,6 +244,7 @@ class QbittorrentClient:
             seeding_time_limit=int(raw.get("seeding_time_limit", -2) or -2),
             inactive_seeding_time_limit=int(raw.get("inactive_seeding_time_limit", -2) or -2),
             share_limit_action=raw.get("share_limit_action", "") or "",
+            share_limits_mode=raw.get("share_limits_mode", "") or "",
             category=raw.get("category", "") or "",
             tags=tags,
             save_path=raw.get("save_path", "") or "",
@@ -274,14 +290,20 @@ class QbittorrentClient:
         None means "use the global setting" for ratio and seeding time, and
         "keep what the torrent has" for the inactive-time limit.
 
-        qBittorrent 5 requires *every* field on this endpoint — including
-        `shareLimitAction`, which it rejects the whole call for omitting — so
-        the ones we are not changing are read back and resent rather than left
-        out of the form. `share_limit_action` in particular decides whether
-        hitting a limit stops the torrent or deletes it, so it is echoed back
-        exactly and never defaulted.
+        From 5.2.0 the endpoint requires `shareLimitAction` and from 5.3.0 also
+        `shareLimitsMode`; it rejects the whole call when one is missing, and
+        older versions ignore names they do not know. So every field is sent,
+        and the ones we are not changing are read back from the torrent.
+        `share_limit_action` decides whether hitting a limit stops the torrent
+        or deletes it, so it is echoed exactly and never defaulted when the
+        torrent reports one. If the torrent cannot be read back nothing is
+        sent.
         """
         current = await self.get_torrent(infohash)
+        if current is None:
+            # Without the torrent's own action and mode there is nothing safe
+            # to send: defaults could turn "stop at limit" into "delete".
+            raise ClientError(f"cannot set share limits: {infohash[:8]} not found in the client")
         payload: dict[str, Any] = {
             "hashes": infohash,
             "ratioLimit": self.USE_GLOBAL_LIMIT if ratio is None else ratio,
@@ -292,20 +314,25 @@ class QbittorrentClient:
                 inactive_minutes
                 if inactive_minutes is not None
                 else current.inactive_seeding_time_limit
-                if current
-                else self.USE_GLOBAL_LIMIT
             ),
+            # Required from 5.2.0 (action) and 5.3.0 (mode); versions that do
+            # not know a name ignore it. Echoed, never invented.
+            "shareLimitAction": current.share_limit_action or "Default",
+            "shareLimitsMode": current.share_limits_mode or "Default",
         }
-        # Absent on qBittorrent 4, which also does not accept the parameter.
-        if current and current.share_limit_action:
-            payload["shareLimitAction"] = current.share_limit_action
         await self._post("/torrents/setShareLimits", payload)
 
     async def add_tracker(self, infohash: str, url: str) -> None:
         await self._post("/torrents/addTrackers", {"hash": infohash, "urls": url})
 
     async def replace_tracker(self, infohash: str, old_url: str, new_url: str) -> None:
-        await self._post("/torrents/editTracker", {"hash": infohash, "origUrl": old_url, "newUrl": new_url})
+        # 5.2.0 renamed origUrl to url and rejects the call without it. The
+        # server only checks that the required names are present, so sending
+        # both works on every version.
+        await self._post(
+            "/torrents/editTracker",
+            {"hash": infohash, "origUrl": old_url, "url": old_url, "newUrl": new_url},
+        )
 
     async def remove_trackers(self, infohash: str, urls: list[str]) -> None:
         await self._post("/torrents/removeTrackers", {"hash": infohash, "urls": "|".join(urls)})
@@ -328,6 +355,8 @@ class QbittorrentClient:
         skip_checking: bool = False,
         paused: bool = False,
         use_auto_tmm: bool = False,
+        unlimited_share: bool = False,
+        content_layout: str = "",
     ) -> None:
         # An explicit path is a decision the caller already made; automatic
         # management would silently move the torrent somewhere else, and
@@ -348,8 +377,37 @@ class QbittorrentClient:
             form["tags"] = ",".join(tags)
         if save_path:
             form["savepath"] = save_path
+        if content_layout:
+            # "Original" keeps the files where the old torrent had them, which
+            # is what lets a re-add find its data again.
+            form["contentLayout"] = content_layout
+        if unlimited_share:
+            # R-04: set at add time, so protection from a share-limit purge does
+            # not depend on a second call that 5.3+ may reject. Older versions
+            # ignore the names they do not know.
+            form["ratioLimit"] = "-1"
+            form["seedingTimeLimit"] = "-1"
+            form["inactiveSeedingTimeLimit"] = "-1"
         files = {"torrents": ("stallarr.torrent", data, "application/x-bittorrent")}
-        await self._request("POST", "/torrents/add", data=form, files=files)
+        resp = await self._request("POST", "/torrents/add", data=form, files=files)
+        self._check_add_answer(resp)
+
+    @staticmethod
+    def _check_add_answer(resp: httpx.Response) -> None:
+        """Up to 5.1 a rejected add is HTTP 200 with the body "Fails."; from
+        5.2 it is a JSON count (and 409 when nothing was added)."""
+        body = resp.text.strip()
+        if body == "Fails.":
+            raise ClientError("qBittorrent refused the torrent (answered Fails.)")
+        try:
+            counts = resp.json()
+        except ValueError:
+            return
+        added = int(counts.get("success_count", 0)) + int(counts.get("pending_count", 0)) if (
+            isinstance(counts, dict) and "success_count" in counts
+        ) else None
+        if added == 0:
+            raise ClientError("qBittorrent added no torrent (success_count 0)")
 
     async def delete(self, infohash: str, delete_files: bool = False) -> None:
         await self._post(

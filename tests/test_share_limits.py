@@ -72,15 +72,17 @@ async def test_a_non_default_action_is_preserved_not_reset():
     assert sent[0]["shareLimitAction"] == "Remove"
 
 
-async def test_qbittorrent_4_is_sent_no_action_at_all():
-    """4.x has no such field and rejects the parameter."""
+async def test_qbittorrent_4_is_sent_defaults_it_ignores():
+    """4.x ignores names it does not know (it does not reject them), so the
+    fields are always sent: 5.2 and 5.3 reject a call that lacks them."""
     sent = []
     v4 = {k: v for k, v in V5_TORRENT.items() if k != "share_limit_action"}
     client = client_holding(v4, sent)
 
     await client.set_share_limits("a" * 40, seeding_minutes=None)
 
-    assert "shareLimitAction" not in sent[0]
+    assert sent[0]["shareLimitAction"] == "Default"
+    assert sent[0]["shareLimitsMode"] == "Default"
 
 
 async def test_the_untouched_limit_is_resent_unchanged():

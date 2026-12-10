@@ -142,13 +142,25 @@ history row records a success that changed nothing. `recovery.actions.blocking_l
 detects it; `lift_share_limits` is the only step that clears it, and it fires
 only from the hit-and-run ladder because it overwrites a setting the user chose.
 
-`/torrents/setShareLimits` on qBittorrent 5 rejects the whole call unless
-*every* field is present, `shareLimitAction` included — so
-`set_share_limits` reads the torrent back and resends the fields it is not
-changing. Echo that action rather than defaulting it: it decides whether hitting
-a limit stops the torrent or **deletes** it, and normalising it to `Default`
-would be a silent data-loss policy change. qBittorrent 4 has no such field and
-rejects the parameter, hence the empty-string check.
+`/torrents/setShareLimits` requires `shareLimitAction` from qBittorrent 5.2.0 and
+also `shareLimitsMode` from 5.3.0, and rejects the whole call when one is
+missing; older versions ignore names they do not know. So `set_share_limits`
+always sends every field, reading the torrent back for the ones it is not
+changing, and raises instead of sending anything if the torrent cannot be read.
+Echo the action rather than defaulting it: it decides whether hitting a limit
+stops the torrent or **deletes** it, and normalising it to `Default` would be a
+silent data-loss policy change.
+
+**The client is tested against a fake that enforces each release's contract.**
+`tests/fake_qbit.py` models 4.6.7, 5.1.4, 5.2.3 and 5.3.1 (required form names,
+`torrents/add` answers, asynchronous removal). A request the real server would
+reject must fail there; add a version when qBittorrent releases one. A failed
+`torrents/trackers` call marks the torrent `trackers_known = False` and the
+scan skips it, because an empty list would read as healthy and clear its
+escalation. `add_torrent_file` raises on a refused add (`Fails.` up to 5.1,
+HTTP 409 or zero counts from 5.2), and `replace_torrent` exports the current
+.torrent, waits for the asynchronous removal, re-adds, and puts the export back
+if anything fails.
 
 **Deletion is the one irreversible action, and `unregistered` is an inference.**
 It comes from an empty search result or an announce message, and a tracker whose

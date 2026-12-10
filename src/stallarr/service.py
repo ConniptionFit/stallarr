@@ -180,6 +180,7 @@ class StallarrService:
             await self.client.connect()
             version = await self.client.version()
             self.client_status = {"connected": True, "detail": f"qBittorrent {version}"}
+            log.info("connected to qBittorrent %s", version)
         except ClientError as exc:
             self.client_status = {"connected": False, "detail": str(exc)}
             log.error("torrent client unavailable: %s", exc)
