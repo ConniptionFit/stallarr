@@ -21,6 +21,7 @@ from .diagnosis import diagnose_local, enrich, should_skip
 from .discovery import Discovery
 from .integrations.arr import ArrRouter
 from .models import (
+    ActionKind,
     ActionResult,
     Ailment,
     Diagnosis,
@@ -81,6 +82,10 @@ class ScanSummary:
         return max(self.finished_at - self.started_at, 0.0)
 
 
+#: How often the scan loop re-probes every tracker for the dashboard pills.
+TRACKER_STATUS_REFRESH_SECONDS = 1800.0
+
+
 class StallarrService:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -112,6 +117,12 @@ class StallarrService:
         #: from data already fetched, so it costs no extra client or tracker call.
         self.library: dict[str, Any] = library_stats([])
         self.scanning = False
+        #: When the tracker pills were last probed; they were frozen until a save (E-26).
+        self._tracker_status_at = 0.0
+        #: The last scan's seeding requirements, for actions taken between scans.
+        self._requirements: dict[str, dict[str, SeedingRequirement]] = {}
+        #: Torrents escalated, from the database; refreshed at the top of each scan.
+        self._escalated: set[str] = set()
         #: "connected", "firewalled", "disconnected" or None (unknown), read each scan.
         self.connection: str | None = None
         #: The ratio builder. Owns its own loop; see discovery/__init__.py.
@@ -320,6 +331,7 @@ class StallarrService:
                 "capabilities": sorted(str(c) for c in plugin.capabilities),
             }
 
+        self._tracker_status_at = time.monotonic()
         plugins = list(self.router.plugins.values())
         if not plugins:
             self.tracker_status = {}
@@ -338,7 +350,13 @@ class StallarrService:
 
     async def _loop(self) -> None:
         while not self._stopping:
+            # Cleared before the scan, not after: a trigger that arrives while
+            # it runs (a settings save, a manual scan) must start the next one
+            # at once, not be wiped and wait out the interval.
+            self._wake.clear()
             try:
+                if time.monotonic() - self._tracker_status_at >= TRACKER_STATUS_REFRESH_SECONDS:
+                    await self.refresh_tracker_status()
                 await self.scan()
                 await db.prune_history(self.cfg.history_retention_days)
                 await db.prune_seeding_obligations(self.cfg.history_retention_days)
@@ -353,7 +371,6 @@ class StallarrService:
                 log.exception("scan loop iteration failed")
 
             interval = max(self.cfg.scan_interval_minutes, 1) * 60
-            self._wake.clear()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=interval)
             except TimeoutError:
@@ -404,6 +421,17 @@ class StallarrService:
         elif previous_connection == "disconnected":
             await self._notify(self.notifier.client_online)
 
+        # The database is the record of who has been escalated; the tag is a
+        # mirror. Seeding it from existing tags means the first run after an
+        # upgrade does not send every dead torrent through its ladder again.
+        self._escalated = await db.escalated_hashes()
+        tag = self.cfg.recovery.escalation_tag
+        if tag:
+            for torrent in torrents:
+                if tag in torrent.tags and torrent.infohash not in self._escalated:
+                    await db.record_attempt(torrent.infohash, "legacy", str(ActionKind.ESCALATE))
+                    self._escalated.add(torrent.infohash)
+
         ignored = await db.ignored_hashes()
         summary.total = len(torrents)
         self.library = library_stats(torrents, self.router)
@@ -428,6 +456,7 @@ class StallarrService:
         requirements, answered = await self._seeding_requirements()
         # Before any repair runs, so an obligation exists to credit the repair
         # against — and so a scan that dies partway still recorded what is owed.
+        self._requirements = requirements
         await self._record_obligations(requirements, answered)
         #: (tracker, normalised name) -> what the local torrent is doing about it
         matched_requirements: dict[tuple[str, str], str] = {}
@@ -436,6 +465,18 @@ class StallarrService:
             reason = should_skip(torrent, self.cfg.rules, ignored)
             if reason:
                 summary.skipped += 1
+                # Skipped is "not diagnosed", not "not in the client". Matching
+                # it here keeps its requirement from being reported missing and
+                # the .torrent from being fetched and re-added (E-19).
+                skipped_plugin = self.router.for_hosts(torrent.tracker_hosts)
+                _apply_seeding_requirement(
+                    Diagnosis(
+                        torrent=torrent,
+                        tracker_id=skipped_plugin.id if skipped_plugin else None,
+                    ),
+                    requirements,
+                    matched_requirements,
+                )
                 continue
 
             plugin = self.router.for_hosts(torrent.tracker_hosts)
@@ -454,6 +495,8 @@ class StallarrService:
                 or torrent.infohash in confirm
             )
             if not diagnosis.healthy and worth_asking:
+                if torrent.infohash in recheck:
+                    await db.mark_tried(torrent.infohash)
                 answer = await enrich(diagnosis, plugin, self.cfg.rules)
                 if answer is not None:
                     await db.mark_verified(torrent.infohash, answer)
@@ -492,7 +535,7 @@ class StallarrService:
                 if plugin is not None and plugin.id:
                     healthy_sample.setdefault(plugin.id, torrent)
                 summary.healthy += 1
-                if _was_previously_sick(torrent, self.cfg):
+                if _was_previously_sick(torrent, self.cfg, self._escalated):
                     summary.recovered += 1
                     await self.engine.on_recovered(diagnosis)
                 continue
@@ -529,7 +572,12 @@ class StallarrService:
         # cleared" — a resolution nobody is told about is a problem nobody
         # believes is fixed.
         was_owed = bool(self.seeding_report)
-        self.seeding_report = self._seeding_report(requirements, matched_requirements, recovered)
+        report = self._seeding_report(requirements, matched_requirements, recovered)
+        # A tracker that did not answer says nothing about what it is owed.
+        # Keeping its last rows is what stops one timeout reading as "all debts
+        # settled" and sending a "cleared" alert while a countdown still runs.
+        report += [r for r in self.seeding_report if r["tracker"] not in answered]
+        self.seeding_report = report
         if self.seeding_report:
             await self._notify(self.notifier.seeding_digest, self.seeding_report)
         elif was_owed:
@@ -674,7 +722,13 @@ class StallarrService:
             if settled:
                 log.info("%s: %d seeding obligation(s) no longer listed", tracker_id, settled)
 
-    async def _note_intervention(self, tracker: str, name: str, result: ActionResult | None) -> None:
+    async def _note_intervention(
+        self,
+        tracker: str,
+        name: str,
+        result: ActionResult | None,
+        torrent: Torrent | None = None,
+    ) -> None:
         """Credit a repair against the seeding debt it was aimed at.
 
         Only a successful, real action counts. A dry run changed nothing and a
@@ -682,6 +736,12 @@ class StallarrService:
         claim hit-and-runs it did not avert.
         """
         if result is None or not result.ok or result.dry_run or not tracker:
+            return
+        # Escalating hands the torrent to a human; it repairs nothing. A resume
+        # of a torrent that was running changed nothing either.
+        if result.kind is ActionKind.ESCALATE:
+            return
+        if result.kind is ActionKind.RESUME and torrent is not None and not torrent.is_paused:
             return
         await db.note_seeding_intervention(tracker, normalise_release(name), str(result.kind))
 
@@ -758,7 +818,7 @@ class StallarrService:
 
             budget -= 1
             summary.actions += 1
-            if result.ok:
+            if result.ok and not result.dry_run:
                 recovered.add((tracker_id, requirement.torrent_id))
             else:
                 summary.errors.append(f"{requirement.name[:40]}: {result.message}")
@@ -793,15 +853,20 @@ class StallarrService:
             return set()
 
         verified = await db.verified_map()
+        tried = await db.tried_map()
         cutoff = time.time() - rules.recheck_escalated_days * 86400
+
         due = [
             torrent
             for torrent in torrents
             if self._already_escalated(torrent)
             and not should_skip(torrent, rules, ignored)
             and verified.get(torrent.infohash, 0) < cutoff
+            and self._can_look_up(torrent)
         ]
-        due.sort(key=lambda t: verified.get(t.infohash, 0))
+        # By last *attempt*: a torrent whose lookups fail goes to the back
+        # instead of being first in line on every scan.
+        due.sort(key=lambda t: max(tried.get(t.infohash, 0), verified.get(t.infohash, 0)))
         chosen = {torrent.infohash for torrent in due[:budget]}
         if due:
             log.info(
@@ -810,6 +875,15 @@ class StallarrService:
                 len(due),
             )
         return chosen
+
+    def _can_look_up(self, torrent: Torrent) -> bool:
+        """Can this torrent's tracker answer "does it still exist"?
+
+        One that cannot never stamps the torrent, so it would stay due forever
+        and crowd out the ones that can be checked.
+        """
+        plugin = self.router.for_hosts(torrent.tracker_hosts)
+        return plugin is not None and plugin.can(Capability.TORRENT_INFO)
 
     async def _confirm_candidates(
         self, torrents: list[Torrent], ignored: set[str], gone: dict[str, int]
@@ -1014,7 +1088,7 @@ class StallarrService:
         Clearing the tag, which "Reset" in the UI does, brings it back.
         """
         tag = self.cfg.recovery.escalation_tag
-        return bool(tag) and tag in torrent.tags
+        return torrent.infohash in getattr(self, "_escalated", ()) or (bool(tag) and tag in torrent.tags)
 
     async def _handle(self, diagnosis: Diagnosis, summary: ScanSummary) -> ActionResult | None:
         if not self.cfg.recovery.enabled or self.engine is None:
@@ -1027,7 +1101,7 @@ class StallarrService:
             finding = diagnosis.primary
             if finding and finding.ailment is Ailment.HIT_AND_RUN_RISK:
                 await self._note_intervention(
-                    diagnosis.tracker_id or "", diagnosis.torrent.name, result
+                    diagnosis.tracker_id or "", diagnosis.torrent.name, result, diagnosis.torrent
                 )
         return result
 
@@ -1040,18 +1114,30 @@ class StallarrService:
         if torrent is None:
             return {"ok": False, "message": "torrent not found in client"}
 
-        plugin = self.router.for_hosts(torrent.tracker_hosts)
-        diagnosis = diagnose_local(torrent, self.cfg.rules, plugin)
-        if diagnosis.healthy:
-            return {"ok": True, "message": "torrent looks healthy — nothing to do"}
+        # Under the scan lock: a repair step racing the scan's own would be two
+        # actions on one torrent, and a reload could close the client under it.
+        async with self._scan_lock:
+            plugin = self.router.for_hosts(torrent.tracker_hosts)
+            diagnosis = diagnose_local(torrent, self.cfg.rules, plugin)
+            # The dashboard lists a torrent the tracker wants seeded as a
+            # hit-and-run risk; answering "looks healthy" to the button on that
+            # row would contradict it (E-25). The last scan's list is current
+            # enough, and costs no tracker call.
+            _apply_seeding_requirement(diagnosis, self._requirements, {})
+            if diagnosis.healthy:
+                return {"ok": True, "message": "torrent looks healthy — nothing to do"}
 
-        answer = await enrich(diagnosis, plugin, self.cfg.rules)
-        if answer is not None:
-            await db.mark_verified(infohash, answer)
-        result = await self.engine.repair(diagnosis)
-        if result is None:
-            return {"ok": False, "message": "no recovery step is due (cooling down or exhausted)"}
-        return {"ok": result.ok, "action": str(result.kind), "message": result.message}
+            answer = await enrich(diagnosis, plugin, self.cfg.rules)
+            if answer is not None:
+                await db.mark_verified(infohash, answer)
+                _apply_seeding_requirement(diagnosis, self._requirements, {})
+            result = await self.engine.repair(diagnosis)
+            if result is None:
+                return {
+                    "ok": False,
+                    "message": "no recovery step is due (cooling down or exhausted)",
+                }
+            return {"ok": result.ok, "action": str(result.kind), "message": result.message}
 
     async def reset_ladder(self, infohash: str) -> None:
         """Clear attempt history so recovery starts from the top again."""
@@ -1416,8 +1502,15 @@ def _apply_seeding_requirement(
     )
 
 
-def _was_previously_sick(torrent: Torrent, cfg: Config) -> bool:
-    return any(tag.startswith("stallarr:") for tag in torrent.tags)
+def _was_previously_sick(torrent: Torrent, cfg: Config, escalated: set[str] | None = None) -> bool:
+    """Did stallarr repair or give up on this torrent?
+
+    Only the working and escalation tags say so. A `stallarr:` prefix match also
+    caught the re-download tag, which made every re-added torrent count as
+    "recovered" on every scan.
+    """
+    tags = {cfg.recovery.working_tag, cfg.recovery.escalation_tag} - {""}
+    return bool(tags & set(torrent.tags)) or torrent.infohash in (escalated or ())
 
 
 def _diagnosis_json(diagnosis: Diagnosis) -> dict[str, Any]:

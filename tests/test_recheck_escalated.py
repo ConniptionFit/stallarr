@@ -50,7 +50,11 @@ def service(**rules) -> StallarrService:
     cfg = Config()
     for key, value in rules.items():
         setattr(cfg.rules, key, value)
-    return StallarrService(cfg)
+    svc = StallarrService(cfg)
+    # These torrents carry no tracker; what is under test is the queue, not
+    # which plugins can answer (see the E-21 tests at the bottom).
+    svc._can_look_up = lambda t: True
+    return svc
 
 
 async def checked_days_ago(infohash: str, days: float) -> None:
@@ -174,3 +178,32 @@ async def test_stale_check_records_are_pruned():
     await db.prune_tracker_checks(30)
 
     assert set(await db.verified_map()) == {two.infohash}
+
+
+# --- E-21: a torrent that cannot be answered must not starve the rest ---------
+
+
+async def test_a_torrent_whose_tracker_cannot_look_it_up_is_never_due():
+    svc = service()
+    svc._can_look_up = lambda t: False
+
+    assert await svc._recheck_candidates([torrent("one")], set()) == set()
+
+
+async def test_the_queue_rotates_on_last_attempt_not_last_answer():
+    """"one" never answers; once asked it goes behind "two" instead of being
+    first in line on every scan."""
+    svc = service(recheck_escalated_max_per_scan=1)
+    await db.mark_tried(torrent("one").infohash)
+
+    due = await svc._recheck_candidates([torrent("one"), torrent("two")], set())
+
+    assert due == {torrent("two").infohash}
+
+
+async def test_an_attempt_alone_does_not_count_as_checked():
+    await db.mark_tried(torrent("one").infohash)
+
+    verified = await db.verified_map()
+
+    assert verified.get(torrent("one").infohash, 0) == 0

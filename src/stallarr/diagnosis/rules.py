@@ -150,7 +150,9 @@ def _check_paused(torrent: Torrent, rules: RuleConfig, findings: list[Finding]) 
     # self-inflicted — including the client stopping it at its own share limit.
     # Naming that cause when we can see it is the difference between a report
     # someone can act on and one that sends them looking for a bug in stallarr.
-    ours = any(tag.startswith("stallarr:") for tag in torrent.tags)
+    ours = any(
+        tag.startswith("stallarr:") and tag != "stallarr:redownloaded" for tag in torrent.tags
+    )
     if not (ours or rules.flag_user_paused):
         return
 

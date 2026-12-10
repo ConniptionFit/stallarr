@@ -396,3 +396,51 @@ def test_a_stopped_torrent_the_site_deleted_is_still_unregistered():
     diagnosis = diagnose_local(torrent, RuleConfig(), _plugin())
 
     assert Ailment.UNREGISTERED in diagnosis.ailments
+
+
+# --- WP-7: obligations and scan state ----------------------------------------
+
+from stallarr.config import Config  # noqa: E402
+from stallarr.service import _was_previously_sick  # noqa: E402
+
+
+def test_a_redownloaded_torrent_does_not_count_as_previously_sick():
+    cfg = Config()
+    plain = make_torrent(tags=[cfg.recovery.redownload_tag, "stallarr:redownloaded"])
+
+    assert not _was_previously_sick(plain, cfg)
+    assert _was_previously_sick(make_torrent(tags=[cfg.recovery.working_tag]), cfg)
+    assert _was_previously_sick(make_torrent(tags=[cfg.recovery.escalation_tag]), cfg)
+
+
+def test_the_new_default_redownload_tag_has_no_stallarr_prefix_and_the_old_one_migrates(
+    monkeypatch, tmp_path
+):
+    from stallarr import config as config_module
+
+    assert Config().recovery.redownload_tag == "stallarr-redownloaded"
+    path = tmp_path / "config.json"
+    path.write_text('{"recovery": {"redownload_tag": "stallarr:redownloaded"}}')
+    monkeypatch.setattr(config_module, "CONFIG_PATH", path, raising=False)
+    cfg = config_module.load()
+    assert cfg.recovery.redownload_tag == "stallarr-redownloaded"
+
+
+def test_a_user_pause_on_a_redownloaded_torrent_is_left_alone():
+    from stallarr.config import RuleConfig
+
+    torrent = make_torrent(
+        state=TorrentState.PAUSED, raw_state="stoppedUP", tags=["stallarr:redownloaded"]
+    )
+
+    diagnosis = diagnose_local(torrent, RuleConfig())
+
+    assert Ailment.UNEXPECTEDLY_PAUSED not in diagnosis.ailments
+
+
+async def test_escalation_survives_losing_the_tag():
+    await db.record_attempt("e" * 40, "tracker_down", "escalate")
+
+    assert "e" * 40 in await db.escalated_hashes()
+    await db.clear_attempts("e" * 40)
+    assert "e" * 40 not in await db.escalated_hashes()

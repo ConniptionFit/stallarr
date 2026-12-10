@@ -156,7 +156,7 @@ class RecoveryConfig(BaseModel):
     #: that makes a re-add free when the data is still on disk.
     redownload_use_auto_tmm: bool = True
     #: Tag applied to re-added torrents, so they are obvious in the client.
-    redownload_tag: str = "stallarr:redownloaded"
+    redownload_tag: str = "stallarr-redownloaded"
 
     #: Delete torrents the tracker has itself deleted. Off by default: it is the
     #: only irreversible thing stallarr does.
@@ -724,6 +724,11 @@ def load() -> Config:
 
     cfg = _validate_clamping(_apply_env(data))
     dirty = _migrate_ladder(cfg)
+    if cfg.recovery.redownload_tag == LEGACY_REDOWNLOAD_TAG:
+        # The old default carried the `stallarr:` prefix, which made a user's
+        # pause on a re-downloaded torrent read as stallarr's own.
+        cfg.recovery.redownload_tag = "stallarr-redownloaded"
+        dirty = True
     if not cfg.web.session_secret:
         cfg.web.session_secret = secrets.token_hex(32)
         dirty = True
@@ -735,6 +740,10 @@ def load() -> Config:
 #: Steps added to DEFAULT_LADDER after a given `ladder_version`. Add an entry
 #: here whenever you add a recovery step, or it will be disabled on every
 #: config that already exists.
+#: The re-download tag before E-20. Torrents already carrying it keep it, and
+#: the code ignores it by name.
+LEGACY_REDOWNLOAD_TAG = "stallarr:redownloaded"
+
 _LADDER_ADDITIONS: dict[int, list[str]] = {
     2: ["lift_share_limits"],
 }
