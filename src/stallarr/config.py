@@ -191,6 +191,9 @@ class RecoveryConfig(BaseModel):
     delete_export_torrents: bool = True
     #: Where those files go. Relative paths resolve inside the data directory.
     delete_export_dir: str = "graveyard"
+    #: Exported .torrent files embed the announce passkey, so keeping them
+    #: forever keeps a credential on disk forever. 0 keeps them for good.
+    delete_export_retention_days: int = Field(0, ge=0)
 
     # --- downloads that will never finish ---------------------------------------
     # A download nobody is seeding stays "stalled" forever: no ladder step can

@@ -86,12 +86,17 @@ def _check_trackers(torrent: Torrent, plugin: TrackerPlugin | None, findings: li
 
     for entry in real:
         verdict = plugin.classify_message(entry.message) if plugin else _default_classify(entry.message)
+        if verdict not in ("unregistered", "auth"):
+            continue
+        # One dead tracker on a multi-tracker torrent is not grounds to condemn
+        # it, or to rewrite its announce URL, while another entry still works.
+        if any(other.working for other in real if other is not entry):
+            continue
         if verdict == "unregistered":
             findings.append(Finding(Ailment.UNREGISTERED, f"{entry.host}: {entry.message}", source="announce"))
-            return
-        if verdict == "auth":
+        else:
             findings.append(Finding(Ailment.TRACKER_AUTH, f"{entry.host}: {entry.message}"))
-            return
+        return
 
     # Only call the tracker down when *every* real tracker is failing; a torrent
     # with one dead backup tracker is still perfectly healthy.

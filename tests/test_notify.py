@@ -247,3 +247,17 @@ def test_url_problems_flags_unusable_urls():
     )
     assert len(url_problems(cfg)) == 2
     assert url_problems(Config()) == []
+
+
+async def test_a_delete_alert_is_not_deduped_against_the_unregistered_alert():
+    """E-08: they share infohash and ailment."""
+    from stallarr.models import ActionKind, ActionResult
+
+    note, sent = notifier(**ntfy_kwargs())
+    torrent = make_torrent(infohash="d" * 40)
+    diagnosis = Diagnosis(torrent=torrent, findings=[Finding(Ailment.UNREGISTERED, "gone")])
+
+    await note.alert(diagnosis, ActionResult(ActionKind.ESCALATE, True, "escalated"))
+    await note.alert(diagnosis, ActionResult(ActionKind.DELETE, True, "deleted"))
+
+    assert len(sent) == 2

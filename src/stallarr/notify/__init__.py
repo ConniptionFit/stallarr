@@ -11,7 +11,7 @@ import httpx
 
 from .. import db
 from ..config import NotifyConfig
-from ..models import ActionResult, Diagnosis, Severity
+from ..models import ActionKind, ActionResult, Diagnosis, Severity
 from ..utils import redact_secrets, truncate
 
 log = logging.getLogger(__name__)
@@ -80,8 +80,12 @@ class Notifier:
         if int(diagnosis.severity) < self.cfg.min_severity:
             return
 
+        # A deletion is a different event from the "unregistered" alert that
+        # preceded it and is never deduped: it shares infohash and ailment, and
+        # only passed before because the soak was longer than the dedupe window.
+        deleted = result is not None and result.kind is ActionKind.DELETE and not result.dry_run
         key = f"{diagnosis.torrent.infohash}:{finding.ailment}"
-        if not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
+        if not deleted and not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
             return
 
         title = f"{_icon(diagnosis.severity)} {_label(finding.ailment)}"

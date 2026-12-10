@@ -171,17 +171,38 @@ redundant:
 
   * **A soak period** (`db.condemned`). A torrent must have been *continuously*
     unregistered for `delete_min_age_hours`; the row is dropped the instant the
-    verdict lifts, so a flicker resets the clock. `condemn()` seeds `first_at`
-    from the earliest matching history row, so a restart does not hand every
-    known-dead torrent a fresh day of grace.
+    verdict lifts, so a flicker resets the clock. A new row always starts at
+    "now": history cannot tell an earlier, cleared episode from this one, and
+    back-dating from it once let a second flicker skip the soak entirely. The
+    table survives restarts, so nothing is lost by starting at now.
+  * **A verdict from a lookup is confirmed again, against a control.** A finding
+    carries a `source`: `announce` (the tracker's own message) or `lookup`. A
+    lookup's "gone" is stored in `tracker_checks.gone_since` and carried forward
+    on later scans (escalated torrents are not re-asked each scan, and without
+    this the verdict would vanish and the soak restart). Once the soak has
+    elapsed, the deleting scan asks again and deletes only on a fresh "gone",
+    after a *control lookup* of one locally healthy torrent on the same tracker
+    still reads as existing. Only sick torrents are ever looked up, so a lookup
+    that says "gone" to everything lands near the sick share of the library,
+    far under the breaker's limit; the control is what catches it. No healthy
+    torrent to test with means blocked, and the block shows in
+    `deletion_blocks`.
   * **A circuit breaker** on the share of one tracker's torrents that are
-    unregistered — calibrated loose (0.5) on purpose. A broken lookup lands near
-    1.0; a site that prunes hard lands at 0.05–0.3 and is telling the truth. A
+    unregistered — calibrated loose (0.5) on purpose. A broken *announce* lands
+    near 1.0 (a broken lookup does not: see the control above); a site that prunes hard lands at 0.05–0.3 and is telling the truth. A
     threshold inside that second range fires constantly on healthy libraries and
     never on the fault, which is how a rail gets switched off for good. It fails
     *closed* when a tracker has no torrent count to judge against.
   * **A per-scan cap**, so anything that defeats both costs a handful.
-  * **`dry_run`**, which reports and touches nothing.
+  * **`dry_run`**, which reports and touches nothing (once per torrent per soak
+    window, not every scan).
+
+Files are never deleted along with a torrent when another torrent in the client
+shares its `content_path` (cross-seeds). A failure partway returns what was
+already done, and a bookkeeping error after the client deleted is logged, not
+turned into a failure. A "deleted" alert is never deduped against the
+"unregistered" one. Exported `.torrent` files embed the passkey, so
+`delete_export_retention_days` can prune them.
 
 Only a *primary* `unregistered` finding qualifies: one dead tracker on a
 multi-tracker torrent is not grounds to erase it. `ActionKind.DELETE` is absent

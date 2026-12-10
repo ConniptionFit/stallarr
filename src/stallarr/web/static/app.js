@@ -1858,7 +1858,8 @@ const SETTINGS_SCHEMA = [
   { path: 'recovery.delete_max_per_scan', label: 'Max deletions per scan', type: 'number' },
   { path: 'recovery.delete_max_tracker_fraction', label: 'Abort if this fraction of a tracker is unregistered', type: 'number' },
   { path: 'recovery.delete_export_torrents', label: 'Keep the .torrent file before deleting', type: 'checkbox' },
-  { path: 'recovery.delete_export_dir', label: 'Keep them in' },
+  { path: 'recovery.delete_export_dir', label: 'Keep them in (these files contain your announce passkey)' },
+  { path: 'recovery.delete_export_retention_days', label: 'Remove kept .torrent files after (days, 0 = never)', type: 'number' },
 
   { group: 'Downloads that never finish' },
   { path: 'recovery.stalled_dead_hours', label: 'Dead after no data for (hours)', type: 'number' },
@@ -1981,6 +1982,43 @@ async function saveConfig(patch) {
   return body;
 }
 
+/**
+ * Switching deletion on, or loosening a guard on it, is the one settings change
+ * that can lose data. Say what is queued before it takes effect, and make the
+ * irreversible switch (delete the files too) need a typed word.
+ */
+async function confirmDeletionChange(patch) {
+  const now = patch.recovery || {};
+  const old = (state.config && state.config.recovery) || {};
+  const turnedOn = now.delete_unregistered === true && !old.delete_unregistered;
+  const filesOn = now.delete_unregistered_files === true && !old.delete_unregistered_files;
+  const loosened =
+    (now.delete_min_age_hours != null && now.delete_min_age_hours < old.delete_min_age_hours) ||
+    (now.delete_max_per_scan != null && now.delete_max_per_scan > old.delete_max_per_scan) ||
+    (now.delete_max_tracker_fraction != null && now.delete_max_tracker_fraction > old.delete_max_tracker_fraction);
+  if (!turnedOn && !filesOn && !loosened) return true;
+
+  let queued = [];
+  try { ({ condemned: queued } = await api('/condemned')); } catch { /* shown below as unknown */ }
+  const perTracker = {};
+  queued.forEach((row) => { perTracker[row.tracker_name || row.tracker || 'unknown'] = (perTracker[row.tracker_name || row.tracker || 'unknown'] || 0) + 1; });
+  const lines = Object.entries(perTracker).map(([name, n]) => `  ${name}: ${n} torrent(s)`);
+  const soonest = queued.length ? Math.min(...queued.map((row) => row.eligible_at || Infinity)) : null;
+  const when = soonest && Number.isFinite(soonest)
+    ? `The first becomes eligible ${new Date(soonest * 1000).toLocaleString()}.`
+    : 'None is eligible yet.';
+  const summary = queued.length
+    ? `Currently condemned:\n${lines.join('\n')}\n${when}`
+    : 'Nothing is condemned right now.';
+  const what = filesOn ? 'DELETE TORRENTS AND THEIR FILES' : turnedOn ? 'delete unregistered torrents' : 'loosen the deletion guards';
+  if (!window.confirm(`You are about to ${what}.\n\n${summary}\n\nContinue?`)) return false;
+  if (filesOn) {
+    const typed = window.prompt('Deleted files cannot be recovered. Type DELETE to switch this on.');
+    return typed === 'DELETE';
+  }
+  return true;
+}
+
 $('#save-settings').addEventListener('click', async () => {
   const patch = {};
   const emptied = [];
@@ -2016,6 +2054,11 @@ $('#save-settings').addEventListener('click', async () => {
 
   if (emptied.length) {
     toast(`Not saved: enter a number for ${emptied.join(', ')}`, 'bad');
+    return;
+  }
+
+  if (!(await confirmDeletionChange(patch))) {
+    toast('Not saved: deletion change not confirmed', 'bad');
     return;
   }
 

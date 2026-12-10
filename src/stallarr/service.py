@@ -396,6 +396,14 @@ class StallarrService:
         # Chosen before the loop so the oldest checks go first: picking as we go
         # would spend the budget on whatever the client happened to list first.
         recheck = await self._recheck_candidates(torrents, ignored)
+        #: Lookup verdicts that outlive the scan that reached them, and the
+        #: condemned torrents due a second opinion before they may be deleted.
+        gone = await db.gone_map()
+        confirm = await self._confirm_candidates(torrents, ignored, gone)
+        #: Torrents a lookup answered "gone" for in *this* scan.
+        confirmed_gone: set[str] = set()
+        #: One locally healthy torrent per tracker, for the control lookup.
+        healthy_sample: dict[str, Torrent] = {}
         #: Torrents per tracker, healthy included — the denominator the deletion
         #: circuit breaker measures "how much of this site went missing" against.
         tracker_totals: dict[str, int] = {}
@@ -425,11 +433,40 @@ class StallarrService:
             # exception is confirming it still exists at all: sites delete
             # torrents that have been superseded, and that verdict turns a
             # permanently stuck "problem" into "safe to remove".
-            worth_asking = not self._already_escalated(torrent) or torrent.infohash in recheck
+            worth_asking = (
+                not self._already_escalated(torrent)
+                or torrent.infohash in recheck
+                or torrent.infohash in confirm
+            )
             if not diagnosis.healthy and worth_asking:
                 answer = await enrich(diagnosis, plugin, self.cfg.rules)
                 if answer is not None:
-                    await db.mark_verified(torrent.infohash)
+                    await db.mark_verified(torrent.infohash, answer)
+                    if answer:
+                        gone.pop(torrent.infohash, None)
+                    else:
+                        gone.setdefault(torrent.infohash, int(time.time()))
+                        confirmed_gone.add(torrent.infohash)
+            # Not asked this scan, or asked and not answered: a lookup said
+            # "gone" earlier and nothing has contradicted it. Carry the verdict
+            # forward so the condemned row survives and the soak measures real
+            # time instead of restarting every scan (E-02).
+            if (
+                not diagnosis.healthy
+                and torrent.infohash in gone
+                and Ailment.UNREGISTERED not in diagnosis.ailments
+            ):
+                since = time.strftime("%Y-%m-%d", time.localtime(gone[torrent.infohash]))
+                diagnosis.findings.append(
+                    Finding(
+                        Ailment.UNREGISTERED,
+                        f"tracker lookup said it no longer lists this torrent (since {since})",
+                        source="lookup",
+                    )
+                )
+            if diagnosis.healthy and torrent.infohash in gone:
+                gone.pop(torrent.infohash, None)
+                await db.clear_gone(torrent.infohash)
 
             # Applied after enrichment so it can overrule it, and outside the
             # escalation guard: a torrent we gave up on is exactly the one most
@@ -437,6 +474,8 @@ class StallarrService:
             _apply_seeding_requirement(diagnosis, requirements, matched_requirements)
 
             if diagnosis.healthy:
+                if plugin is not None and plugin.id:
+                    healthy_sample.setdefault(plugin.id, torrent)
                 summary.healthy += 1
                 if _was_previously_sick(torrent, self.cfg):
                     summary.recovered += 1
@@ -483,7 +522,9 @@ class StallarrService:
 
         # Before repairs: a torrent the site has deleted has nothing to repair,
         # and escalating it first would tag and alert on something about to go.
-        deleted = await self._reap(diagnoses, tracker_totals, summary)
+        deleted = await self._reap(
+            diagnoses, tracker_totals, summary, torrents, confirmed_gone, healthy_sample
+        )
         diagnoses = [d for d in diagnoses if d.torrent.infohash not in deleted]
 
         # Also before repairs, for the same reason: a dead download removed here
@@ -753,8 +794,58 @@ class StallarrService:
             )
         return chosen
 
+    async def _confirm_candidates(
+        self, torrents: list[Torrent], ignored: set[str], gone: dict[str, int]
+    ) -> set[str]:
+        """Condemned torrents resting on a lookup verdict whose soak is over.
+
+        Escalated torrents are not re-asked each scan, but one about to be
+        deleted on a lookup's word alone has to be: the deleting scan needs its
+        own fresh "gone". Oldest first, capped like the deletions themselves.
+        """
+        cfg = self.cfg.recovery
+        if not (cfg.enabled and cfg.delete_unregistered) or not gone:
+            return set()
+        soak = max(cfg.delete_min_age_hours, 0) * 3600
+        now = time.time()
+        present = {t.infohash: t for t in torrents if not should_skip(t, self.cfg.rules, ignored)}
+        due = [
+            row
+            for row in await db.list_condemned()
+            if row["infohash"] in gone and row["infohash"] in present and now - row["first_at"] >= soak
+        ]
+        due.sort(key=lambda row: row["first_at"])
+        return {row["infohash"] for row in due[: max(cfg.delete_max_per_scan, 0)]}
+
+    def _control_lookup(self, healthy_sample: dict[str, Torrent]):
+        """Build the per-tracker control lookup `reap` calls before it deletes
+        on a lookup's word: look one locally healthy torrent up and demand it
+        still reads as existing. A lookup that says "gone" about everything
+        looks, to the circuit breaker, like a few percent of the library."""
+
+        async def control(tracker: str) -> str | None:
+            sample = healthy_sample.get(tracker)
+            plugin = self.router.get(tracker)
+            if sample is None or plugin is None:
+                return "no healthy torrent on this tracker to test the lookup with"
+            try:
+                info = await plugin.torrent_info(sample.infohash, torrent=sample)
+            except TrackerError as exc:
+                return f"control lookup failed ({exc})"
+            if info is None or info.exists is not True:
+                return "a control lookup of a healthy torrent did not come back as existing"
+            return None
+
+        return control
+
     async def _reap(
-        self, diagnoses: list[Diagnosis], totals: dict[str, int], summary: ScanSummary
+        self,
+        diagnoses: list[Diagnosis],
+        totals: dict[str, int],
+        summary: ScanSummary,
+        torrents: list[Torrent] | None = None,
+        confirmed_gone: set[str] | None = None,
+        healthy_sample: dict[str, Torrent] | None = None,
     ) -> set[str]:
         """Delete torrents the tracker has deleted. Returns what went.
 
@@ -775,10 +866,26 @@ class StallarrService:
         ]
 
         try:
-            outcomes = await reap(self.client, diagnoses, self.cfg.recovery, totals)
+            outcomes = await reap(
+                self.client,
+                diagnoses,
+                self.cfg.recovery,
+                totals,
+                torrents=torrents or [],
+                confirmed=confirmed_gone or set(),
+                control=self._control_lookup(healthy_sample or {}),
+                blocks=self.deletion_blocks,
+            )
         except Exception:
             log.exception("deleting unregistered torrents failed")
             return set()
+
+        try:
+            from .recovery.reap import prune_graveyard
+
+            await asyncio.to_thread(prune_graveyard, self.cfg.recovery)
+        except Exception:
+            log.debug("graveyard pruning failed", exc_info=True)
 
         gone: set[str] = set()
         for diagnosis, result in outcomes:
@@ -921,8 +1028,9 @@ class StallarrService:
         if diagnosis.healthy:
             return {"ok": True, "message": "torrent looks healthy — nothing to do"}
 
-        if await enrich(diagnosis, plugin, self.cfg.rules) is not None:
-            await db.mark_verified(infohash)
+        answer = await enrich(diagnosis, plugin, self.cfg.rules)
+        if answer is not None:
+            await db.mark_verified(infohash, answer)
         result = await self.engine.repair(diagnosis)
         if result is None:
             return {"ok": False, "message": "no recovery step is due (cooling down or exhausted)"}
@@ -1268,10 +1376,13 @@ def _apply_seeding_requirement(
         return
 
     matched[(diagnosis.tracker_id or "", key)] = _local_state(diagnosis.torrent)
+    # First, and before the "already uploading" return below: a site that still
+    # demands seeding has not deleted the torrent, and leaving the finding in
+    # place on an uploading torrent is how a live obligation gets condemned.
+    diagnosis.findings = [f for f in diagnosis.findings if f.ailment != Ailment.UNREGISTERED]
     if diagnosis.torrent.upspeed > 0 and not diagnosis.torrent.is_paused:
         return
 
-    diagnosis.findings = [f for f in diagnosis.findings if f.ailment != Ailment.UNREGISTERED]
     # Front of the list so it wins the severity tie in `Diagnosis.primary`
     # against another CRITICAL finding and drives the ladder itself.
     diagnosis.findings.insert(
