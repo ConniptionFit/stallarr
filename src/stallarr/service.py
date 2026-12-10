@@ -99,6 +99,9 @@ class StallarrService:
 
         self.last_scan = ScanSummary()
         self.last_diagnoses: list[Diagnosis] = []
+        self._view_torrents: list[Torrent] = []
+        self._view_at: float = 0.0
+        self._view_lock = asyncio.Lock()
         #: Every torrent the last scan diagnosed (healthy or not), so the Torrents
         #: tab can tell "healthy as of the scan" from "added since" (A-05).
         self.last_scanned: set[str] = set()
@@ -551,6 +554,7 @@ class StallarrService:
 
         try:
             torrents = await self.client.list_torrents()
+            self._view_torrents, self._view_at = torrents, time.time()
             self.client_status = {"connected": True, "detail": self.client_status.get("detail", "ok")}
         except ClientError as exc:
             self.client_status = {"connected": False, "detail": str(exc)}
@@ -1512,7 +1516,7 @@ class StallarrService:
         if self.client is None:
             return {"trackers": {}}
         try:
-            torrents = await self.client.list_torrents()
+            torrents = await self.torrent_view()
         except ClientError as exc:
             log.debug("could not list torrents for seeding view: %s", exc)
             return {"trackers": {}}
@@ -1551,12 +1555,34 @@ class StallarrService:
             )
         return {"trackers": out}
 
+    VIEW_MAX_AGE = 60.0
+
+    async def torrent_view(self, max_age: float | None = None) -> list[Torrent]:
+        """The torrent list for dashboard views, never for decisions.
+
+        The scan stores what it fetched; a view reuses that for up to
+        `VIEW_MAX_AGE` seconds and otherwise refreshes once for everyone
+        (the lock makes concurrent callers share one sweep). The UI polls every
+        ten seconds, and a sweep is one request per torrent on old clients.
+        """
+        limit = self.VIEW_MAX_AGE if max_age is None else max_age
+        if self.client is None:
+            raise ClientError("torrent client not connected")
+        if self._view_at and time.time() - self._view_at < limit:
+            return self._view_torrents
+        async with self._view_lock:
+            if self._view_at and time.time() - self._view_at < limit:
+                return self._view_torrents
+            torrents = await self.client.list_torrents()
+            self._view_torrents, self._view_at = torrents, time.time()
+            return torrents
+
     async def _local_seed_counts(self) -> dict[str, int]:
         """How many torrents we are actually seeding, per tracker."""
         if self.client is None:
             return {}
         try:
-            torrents = await self.client.list_torrents()
+            torrents = await self.torrent_view()
         except ClientError as exc:
             log.debug("could not count local seeds: %s", exc)
             return {}

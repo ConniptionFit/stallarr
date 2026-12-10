@@ -318,7 +318,7 @@ def build_router() -> APIRouter:
         from ..clients.base import ClientError
 
         try:
-            torrents = await service.client.list_torrents()
+            torrents = await service.torrent_view()
         except ClientError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 

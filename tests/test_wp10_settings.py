@@ -127,10 +127,16 @@ class _Client:
 def _stub(torrents, diagnoses=(), scanned=()):
     from stallarr.trackers import TrackerRouter
 
+    client = _Client(torrents)
+
+    async def torrent_view(max_age=None):
+        return await client.list_torrents()
+
     return types.SimpleNamespace(
         cfg=Config(),
         ready=True,
-        client=_Client(torrents),
+        client=client,
+        torrent_view=torrent_view,
         router=TrackerRouter({}),
         last_diagnoses=list(diagnoses),
         last_scanned=set(scanned),
