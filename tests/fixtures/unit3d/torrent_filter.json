@@ -1,0 +1,32 @@
+{
+  "data": [
+    {
+      "type": "torrent",
+      "id": "4821",
+      "attributes": {
+        "name": "Some.Show.S01.1080p.WEB-DL-GRP",
+        "size": 10737418240,
+        "seeders": 4,
+        "leechers": 6,
+        "times_completed": 120,
+        "created_at": "2024-03-02T10:00:00.000000Z",
+        "download_link": "https://tracker.example/torrent/download/4821.<RSS_KEY>"
+      }
+    },
+    {
+      "type": "torrent",
+      "id": "9",
+      "attributes": {
+        "name": "Completely.Unrelated.2001.720p.BluRay-XYZ",
+        "size": 2147483648,
+        "seeders": 900,
+        "leechers": 1,
+        "times_completed": 5000,
+        "created_at": "2021-01-01T00:00:00.000000Z",
+        "download_link": "https://tracker.example/torrent/download/9.<RSS_KEY>"
+      }
+    }
+  ],
+  "links": {"first": "https://tracker.example/api/torrents/filter?page=1"},
+  "meta": {"current_page": 1, "per_page": 25}
+}

@@ -11,7 +11,7 @@ import httpx
 
 from .. import db
 from ..config import NotifyConfig
-from ..models import ActionResult, Diagnosis, Severity
+from ..models import ActionKind, ActionResult, Diagnosis, Severity
 from ..utils import redact_secrets, truncate
 
 log = logging.getLogger(__name__)
@@ -80,8 +80,12 @@ class Notifier:
         if int(diagnosis.severity) < self.cfg.min_severity:
             return
 
+        # A deletion is a different event from the "unregistered" alert that
+        # preceded it and is never deduped: it shares infohash and ailment, and
+        # only passed before because the soak was longer than the dedupe window.
+        deleted = result is not None and result.kind is ActionKind.DELETE and not result.dry_run
         key = f"{diagnosis.torrent.infohash}:{finding.ailment}"
-        if not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
+        if not deleted and not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
             return
 
         title = f"{_icon(diagnosis.severity)} {_label(finding.ailment)}"
@@ -167,7 +171,7 @@ class Notifier:
             resp = await self._client.post(self.cfg.discord_webhook_url, json={"embeds": [embed]})
             if resp.status_code >= 400:
                 log.warning("discord webhook returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("discord webhook failed: %s", redact_secrets(str(exc)))
 
     async def _telegram(self, title: str, fields: dict[str, str]) -> None:
@@ -184,7 +188,7 @@ class Notifier:
             resp = await self._client.post(url, json=payload)
             if resp.status_code >= 400:
                 log.warning("telegram send returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("telegram send failed: %s", redact_secrets(str(exc)))
 
     async def _ntfy(self, title: str, fields: dict[str, str], severity: Severity) -> None:
@@ -211,7 +215,7 @@ class Notifier:
             resp = await self._client.post(endpoint, json=body, headers=self._ntfy_auth())
             if resp.status_code >= 400:
                 log.warning("ntfy publish returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
             log.warning("ntfy publish failed: %s", redact_secrets(str(exc)))
 
     def _ntfy_auth(self) -> dict[str, str]:

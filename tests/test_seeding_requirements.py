@@ -190,3 +190,25 @@ def test_the_local_state_is_recorded_alongside_the_match():
     assert matched[("iptorrents", normalise_release("Some.Release-GRP"))] == (
         "stopped at its seeding time limit"
     )
+
+
+def test_a_live_requirement_clears_unregistered_even_on_an_uploading_torrent():
+    """E-05: the early return for an uploading torrent used to skip the line
+    that removes the finding, so a live obligation could stay condemned."""
+    torrent = Torrent(
+        infohash="c" * 40,
+        name="The Weeknd-Starboy-CD-FLAC-2016-PERFECT",
+        state=TorrentState.SEEDING,
+        upspeed=5000,
+    )
+    diagnosis = Diagnosis(
+        torrent=torrent,
+        findings=[Finding(Ailment.UNREGISTERED, "gone")],
+        tracker_id="iptorrents",
+    )
+    requirement = SeedingRequirement(torrent_id="1", name=torrent.name, seeded_hours=0.2)
+    requirements = {"iptorrents": {normalise_release(torrent.name): requirement}}
+
+    _apply_seeding_requirement(diagnosis, requirements, {})
+
+    assert Ailment.UNREGISTERED not in diagnosis.ailments

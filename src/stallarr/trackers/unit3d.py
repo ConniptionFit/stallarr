@@ -4,12 +4,21 @@ UNIT3D is the most common private-tracker codebase, so most new sites need
 nothing but a subclass with an id, a URL and announce hostnames. See
 darkpeers.py for the canonical example.
 
-API shape (UNIT3D v6/v7):
+API shape (stock UNIT3D, 6.5.0 to 9.2.0):
     Authorization: Bearer <api_token>
-    GET /api/torrents/filter?info_hash=<hex>   -> JSON:API style list
-    GET /api/torrents/<id>                     -> single torrent
-    attributes include: name, info_hash, seeders, leechers, download_link,
-                        times_completed, size, ...
+    GET /api/torrents/<id>                     -> one torrent (404 when gone)
+    GET /api/torrents/filter?name=<text>       -> JSON:API style list
+    attributes include: name, seeders, leechers, download_link, times_completed,
+                        size, ... There is NO info_hash filter and the records
+                        carry no info_hash: an unknown query parameter is
+                        ignored and the default listing comes back.
+
+Looking a torrent up therefore goes through the site's own id. UNIT3D writes
+`<site>/torrents/<id>` into the comment of every .torrent it serves, and
+qBittorrent reports that comment. Only an explicit 404 for that id means the
+torrent is gone; anything else that cannot be matched is "could not determine".
+Never treat an empty search as deletion: a lookup answer is what a delete rests
+on.
 
 Sites drift. Every URL is overridable through the tracker's `options` block, so
 a mismatch is a config change rather than a code change:
@@ -17,25 +26,31 @@ a mismatch is a config change rather than a code change:
     "options": {
       "announce_template": "https://tracker.example.org/announce/{passkey}",
       "filter_path": "/api/torrents/filter",
-      "info_hash_param": "info_hash",
-      "download_template": "{base}/torrent/download/{id}.{passkey}"
+      "show_path": "/api/torrents/{id}",
+      "download_template": "{base}/torrent/download/{id}.{rsskey}"
     }
+
+Two different keys, two different jobs: the *passkey* goes in announce URLs, the
+*rsskey* in download links. They are separate fields.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from ..models import (
+    Torrent,
     TrackerFreeleechEntry,
     TrackerHealth,
     TrackerListing,
     TrackerTorrentInfo,
     UserStats,
 )
-from ..utils import looks_like_torrent
+from ..utils import looks_like_torrent, normalise_release
 from .base import Capability, TrackerError, TrackerPlugin
 
 log = logging.getLogger(__name__)
@@ -55,7 +70,7 @@ class Unit3dPlugin(TrackerPlugin):
         }
         # By-id downloads need a URL we can build without a lookup, which
         # takes either the rsskey or an explicit template.
-        if self._passkey or self.option("download_template"):
+        if self._rsskey or self.option("download_template"):
             base.add(Capability.TORRENT_FILE_BY_ID)
         # Opt-in only: the "my uploads" filter param and the freeleech field
         # name both vary across UNIT3D forks and are unverified here. See
@@ -83,8 +98,13 @@ class Unit3dPlugin(TrackerPlugin):
 
     @property
     def _passkey(self) -> str:
-        # UNIT3D calls it an rsskey in some places; both live in the same field.
-        return self.cfg.passkey or self.option("rsskey", "") or ""
+        """The announce key. Announce URLs only."""
+        return self.cfg.passkey or ""
+
+    @property
+    def _rsskey(self) -> str:
+        """The RSS key. Download links only. `options.rsskey` is still read."""
+        return self.cfg.rsskey or self.option("rsskey", "") or ""
 
     def _json(self, resp) -> Any:
         try:
@@ -134,33 +154,96 @@ class Unit3dPlugin(TrackerPlugin):
         passkey = self._passkey
         if not passkey:
             return None
+        # A URL already in the stock /announce/<key> shape keeps its scheme and
+        # host (sites announce from a different domain than they serve the web
+        # UI from, and that domain is the known-good one); only the key moves.
+        if current:
+            match = re.match(r"^(https?://[^/?#]+(?:/[^?#]*)?/announce/)([^/?#]+)(.*)$", current)
+            if match:
+                rebuilt = f"{match.group(1)}{passkey}{match.group(3)}"
+                return None if rebuilt == current else rebuilt
         template = self.option("announce_template", self.announce_template)
         rebuilt = template.format(base=self.base_url, passkey=passkey, infohash=infohash)
         return None if rebuilt == current else rebuilt
 
-    async def torrent_info(self, infohash: str) -> TrackerTorrentInfo | None:
+    async def torrent_info(
+        self, infohash: str, *, torrent: Torrent | None = None
+    ) -> TrackerTorrentInfo | None:
+        """Look one torrent up by the site's own id. See the module docstring.
+
+        Returns `exists=False` only for an explicit HTTP 404 on the torrent's
+        own id. A size or name mismatch, an unreadable comment or an empty
+        search is `exists=None`.
+        """
         if not self.cfg.api_key:
             return None
-        param = self.option("info_hash_param", "info_hash")
-        path = self.option("filter_path", "/api/torrents/filter")
-        resp = await self.get(path, params={param: infohash, "perPage": 1})
 
+        torrent_id = self._id_from_comment(torrent.comment) if torrent else None
+        if torrent_id:
+            return await self._lookup_by_id(infohash, torrent_id, torrent)
+        return await self._lookup_by_name(infohash, torrent)
+
+    def _id_from_comment(self, comment: str) -> str | None:
+        """The id in `<site>/torrents/<id>`, when the host is this tracker's."""
+        match = re.search(r"https?://[^\s/]+/torrents/(\d+)", comment or "")
+        if not match:
+            return None
+        host = urlparse(match.group(0)).hostname or ""
+        return match.group(1) if self.matches_host(host) or host == urlparse(self.base_url).hostname else None
+
+    async def _lookup_by_id(
+        self, infohash: str, torrent_id: str, torrent: Torrent | None
+    ) -> TrackerTorrentInfo:
+        path = self.option("show_path", "/api/torrents/{id}").format(id=torrent_id)
+        resp = await self.get(path)
         if resp.status_code in (401, 403):
             raise TrackerError(f"{self.id}: API token rejected (HTTP {resp.status_code})")
         if resp.status_code == 404:
-            return TrackerTorrentInfo(infohash=infohash, exists=False)
+            # The one and only "gone" answer: the site was asked about its own
+            # id and said no such torrent.
+            return TrackerTorrentInfo(infohash=infohash, torrent_id=torrent_id, exists=False)
         if resp.status_code >= 400:
             raise TrackerError(f"{self.id}: torrent lookup returned HTTP {resp.status_code}")
 
         records = self._attributes(self._json(resp))
         if not records:
-            # An empty result set is a real signal: the site no longer has it.
-            return TrackerTorrentInfo(infohash=infohash, exists=False)
-
+            return TrackerTorrentInfo(infohash=infohash, torrent_id=torrent_id, exists=None)
         record = records[0]
+        if torrent is not None and not _same_torrent(record, torrent):
+            log.warning(
+                "%s: torrent %s does not match the local torrent %r (size or name differs); "
+                "treating the lookup as inconclusive",
+                self.id,
+                torrent_id,
+                torrent.name,
+            )
+            return TrackerTorrentInfo(infohash=infohash, torrent_id=torrent_id, exists=None)
+        return self._info_from(infohash, torrent_id, record)
+
+    async def _lookup_by_name(
+        self, infohash: str, torrent: Torrent | None
+    ) -> TrackerTorrentInfo | None:
+        if torrent is None or not torrent.name:
+            return None
+        path = self.option("filter_path", "/api/torrents/filter")
+        resp = await self.get(path, params={"name": torrent.name, "perPage": 25})
+        if resp.status_code in (401, 403):
+            raise TrackerError(f"{self.id}: API token rejected (HTTP {resp.status_code})")
+        if resp.status_code >= 400:
+            # A 404 here is the filter *path* missing, not the torrent.
+            raise TrackerError(f"{self.id}: torrent search returned HTTP {resp.status_code}")
+        for record in self._attributes(self._json(resp)):
+            if _same_torrent(record, torrent):
+                rid = record.get("id")
+                return self._info_from(infohash, str(rid) if rid is not None else None, record)
+        # Not found by name is not "gone": names drift and the search is fuzzy.
+        return TrackerTorrentInfo(infohash=infohash, exists=None)
+
+    @staticmethod
+    def _info_from(infohash: str, torrent_id: str | None, record: dict) -> TrackerTorrentInfo:
         return TrackerTorrentInfo(
             infohash=infohash,
-            torrent_id=str(record.get("id")) if record.get("id") is not None else None,
+            torrent_id=torrent_id,
             name=record.get("name"),
             seeders=_as_int(record.get("seeders")),
             leechers=_as_int(record.get("leechers")),
@@ -168,8 +251,10 @@ class Unit3dPlugin(TrackerPlugin):
             raw=record,
         )
 
-    async def fetch_torrent_file(self, infohash: str) -> bytes | None:
-        info = await self.torrent_info(infohash)
+    async def fetch_torrent_file(
+        self, infohash: str, *, torrent: Torrent | None = None
+    ) -> bytes | None:
+        info = await self.torrent_info(infohash, torrent=torrent)
         if info is None or not info.exists:
             return None
 
@@ -252,14 +337,16 @@ class Unit3dPlugin(TrackerPlugin):
     def _download_url(self, info: TrackerTorrentInfo) -> str | None:
         template = self.option("download_template")
         if template and info.torrent_id:
-            return template.format(base=self.base_url, id=info.torrent_id, passkey=self._passkey)
+            return template.format(
+                base=self.base_url, id=info.torrent_id, passkey=self._passkey, rsskey=self._rsskey
+            )
 
         link = info.raw.get("download_link")
         if isinstance(link, str) and link:
             return link
 
-        if info.torrent_id and self._passkey:
-            return f"{self.base_url}/torrent/download/{info.torrent_id}.{self._passkey}"
+        if info.torrent_id and self._rsskey:
+            return f"{self.base_url}/torrent/download/{info.torrent_id}.{self._rsskey}"
         return None
 
     async def user_stats(self) -> UserStats | None:
@@ -414,6 +501,14 @@ def _as_label(value: Any) -> str | None:
         name = value.get("name")
         return str(name) if name else None
     return None
+
+
+def _same_torrent(record: dict, torrent: Torrent) -> bool:
+    """A site record is ours only if the size and the normalised name agree."""
+    size = _as_bytes(record.get("size"))
+    if not size or not torrent.size or size != torrent.size:
+        return False
+    return normalise_release(str(record.get("name") or "")) == normalise_release(torrent.name)
 
 
 def _as_int(value: Any) -> int | None:

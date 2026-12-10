@@ -214,3 +214,50 @@ async def test_the_test_button_explains_an_unconfigured_channel():
 
     assert "error" in result
     assert not sent
+
+
+# --- N-02: a bad channel must not end the scan --------------------------------
+
+
+async def test_invalid_webhook_url_does_not_raise():
+    note, _ = notifier(discord_enabled=True, discord_webhook_url="http://[bad", min_severity=1)
+    # InvalidURL is not an httpx.HTTPError; it used to escape and end the scan.
+    await note._discord("title", {"a": "b"}, 0)
+
+
+async def test_non_latin1_token_does_not_raise():
+    note, _ = notifier(**ntfy_kwargs(ntfy_token="tk_é中"))
+    await note._ntfy("title", {"a": "b"}, Severity.CRITICAL)
+
+
+async def test_service_notify_swallows_sender_errors():
+    from stallarr.service import StallarrService
+
+    async def boom(*_a):
+        raise RuntimeError("bad url")
+
+    await StallarrService._notify(None, boom, 1)
+
+
+def test_url_problems_flags_unusable_urls():
+    from stallarr.config import Config, url_problems
+
+    cfg = Config.model_validate(
+        {"notify": {"discord_webhook_url": "http://[bad", "ntfy_url": "ftp://x"}}
+    )
+    assert len(url_problems(cfg)) == 2
+    assert url_problems(Config()) == []
+
+
+async def test_a_delete_alert_is_not_deduped_against_the_unregistered_alert():
+    """E-08: they share infohash and ailment."""
+    from stallarr.models import ActionKind, ActionResult
+
+    note, sent = notifier(**ntfy_kwargs())
+    torrent = make_torrent(infohash="d" * 40)
+    diagnosis = Diagnosis(torrent=torrent, findings=[Finding(Ailment.UNREGISTERED, "gone")])
+
+    await note.alert(diagnosis, ActionResult(ActionKind.ESCALATE, True, "escalated"))
+    await note.alert(diagnosis, ActionResult(ActionKind.DELETE, True, "deleted"))
+
+    assert len(sent) == 2

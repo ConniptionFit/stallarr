@@ -142,13 +142,25 @@ history row records a success that changed nothing. `recovery.actions.blocking_l
 detects it; `lift_share_limits` is the only step that clears it, and it fires
 only from the hit-and-run ladder because it overwrites a setting the user chose.
 
-`/torrents/setShareLimits` on qBittorrent 5 rejects the whole call unless
-*every* field is present, `shareLimitAction` included — so
-`set_share_limits` reads the torrent back and resends the fields it is not
-changing. Echo that action rather than defaulting it: it decides whether hitting
-a limit stops the torrent or **deletes** it, and normalising it to `Default`
-would be a silent data-loss policy change. qBittorrent 4 has no such field and
-rejects the parameter, hence the empty-string check.
+`/torrents/setShareLimits` requires `shareLimitAction` from qBittorrent 5.2.0 and
+also `shareLimitsMode` from 5.3.0, and rejects the whole call when one is
+missing; older versions ignore names they do not know. So `set_share_limits`
+always sends every field, reading the torrent back for the ones it is not
+changing, and raises instead of sending anything if the torrent cannot be read.
+Echo the action rather than defaulting it: it decides whether hitting a limit
+stops the torrent or **deletes** it, and normalising it to `Default` would be a
+silent data-loss policy change.
+
+**The client is tested against a fake that enforces each release's contract.**
+`tests/fake_qbit.py` models 4.6.7, 5.1.4, 5.2.3 and 5.3.1 (required form names,
+`torrents/add` answers, asynchronous removal). A request the real server would
+reject must fail there; add a version when qBittorrent releases one. A failed
+`torrents/trackers` call marks the torrent `trackers_known = False` and the
+scan skips it, because an empty list would read as healthy and clear its
+escalation. `add_torrent_file` raises on a refused add (`Fails.` up to 5.1,
+HTTP 409 or zero counts from 5.2), and `replace_torrent` exports the current
+.torrent, waits for the asynchronous removal, re-adds, and puts the export back
+if anything fails.
 
 **Deletion is the one irreversible action, and `unregistered` is an inference.**
 It comes from an empty search result or an announce message, and a tracker whose
@@ -159,17 +171,38 @@ redundant:
 
   * **A soak period** (`db.condemned`). A torrent must have been *continuously*
     unregistered for `delete_min_age_hours`; the row is dropped the instant the
-    verdict lifts, so a flicker resets the clock. `condemn()` seeds `first_at`
-    from the earliest matching history row, so a restart does not hand every
-    known-dead torrent a fresh day of grace.
+    verdict lifts, so a flicker resets the clock. A new row always starts at
+    "now": history cannot tell an earlier, cleared episode from this one, and
+    back-dating from it once let a second flicker skip the soak entirely. The
+    table survives restarts, so nothing is lost by starting at now.
+  * **A verdict from a lookup is confirmed again, against a control.** A finding
+    carries a `source`: `announce` (the tracker's own message) or `lookup`. A
+    lookup's "gone" is stored in `tracker_checks.gone_since` and carried forward
+    on later scans (escalated torrents are not re-asked each scan, and without
+    this the verdict would vanish and the soak restart). Once the soak has
+    elapsed, the deleting scan asks again and deletes only on a fresh "gone",
+    after a *control lookup* of one locally healthy torrent on the same tracker
+    still reads as existing. Only sick torrents are ever looked up, so a lookup
+    that says "gone" to everything lands near the sick share of the library,
+    far under the breaker's limit; the control is what catches it. No healthy
+    torrent to test with means blocked, and the block shows in
+    `deletion_blocks`.
   * **A circuit breaker** on the share of one tracker's torrents that are
-    unregistered — calibrated loose (0.5) on purpose. A broken lookup lands near
-    1.0; a site that prunes hard lands at 0.05–0.3 and is telling the truth. A
+    unregistered — calibrated loose (0.5) on purpose. A broken *announce* lands
+    near 1.0 (a broken lookup does not: see the control above); a site that prunes hard lands at 0.05–0.3 and is telling the truth. A
     threshold inside that second range fires constantly on healthy libraries and
     never on the fault, which is how a rail gets switched off for good. It fails
     *closed* when a tracker has no torrent count to judge against.
   * **A per-scan cap**, so anything that defeats both costs a handful.
-  * **`dry_run`**, which reports and touches nothing.
+  * **`dry_run`**, which reports and touches nothing (once per torrent per soak
+    window, not every scan).
+
+Files are never deleted along with a torrent when another torrent in the client
+shares its `content_path` (cross-seeds). A failure partway returns what was
+already done, and a bookkeeping error after the client deleted is logged, not
+turned into a failure. A "deleted" alert is never deduped against the
+"unregistered" one. Exported `.torrent` files embed the passkey, so
+`delete_export_retention_days` can prune them.
 
 Only a *primary* `unregistered` finding qualifies: one dead tracker on a
 multi-tracker torrent is not grounds to erase it. `ActionKind.DELETE` is absent
@@ -251,7 +284,17 @@ next rung during a cooldown would defeat the point of the cooldown.
 
 **Unregistered is terminal.** It escalates immediately and never retries. The
 only authoritative sources are the tracker's own announce message or
-`torrent_info(...).exists == False` — never a timeout.
+`torrent_info(...).exists is False`, which means the site said "no such torrent"
+for its *own id* (HTTP 404 on `/api/torrents/<id>` for UNIT3D) — never a
+timeout, a size or name mismatch, or an empty search. `exists` is a tri-state:
+`None` is "could not tell", and `enrich` returns `True`, `False` or `None` the
+same way, stamping `tracker_checks` only on a real answer. Stock UNIT3D has no
+info_hash filter (an unknown parameter is ignored and the default listing comes
+back), so a lookup goes through the id UNIT3D writes into the .torrent comment
+(`Torrent.comment`), falling back to a name-and-size match that can find a
+torrent but never prove it gone. IPTorrents pages are judged by a positive marker
+(`options.search_marker`, `options.seeding_marker`): an unrecognised page raises
+instead of reading "gone" or "nothing owed".
 
 **Idle seeds are healthy.** Seeding something nobody wants is normal. Upload is
 only flagged when the tracker reports leechers *and* we have no peers, or when
@@ -329,6 +372,15 @@ through `redact_secrets`.
 Unknown is never zero in `TrackerListing`: a missing `free` reads as "not
 freeleech" (excluded under `freeleech_only`), a missing `leechers` as no demand
 credit, a missing `size` as ineligible (the disk budget cannot be checked).
+
+**An unreadable config is never replaced.** `config.load()` retries a transient
+`OSError` (config often lives on a network share) and then raises
+`ConfigUnreadable`; a JSON error keeps the file untouched, runs on defaults with
+recovery off, sets `config.LOAD_ERROR` (shown as a dashboard banner) and makes
+`save()` raise `ConfigReadOnly`. Every save keeps `config.json.bak`, writes mode
+0600, and writes the file's previous value for env-pinned paths so an env-only
+secret never lands in the file. Numeric settings have `Field(ge=..., le=...)`
+bounds; `load()` clamps an old out-of-range value instead of refusing to start.
 
 **Env vars beat the config file, so the UI must say so.** `config.load()`
 reapplies `STALLARR_*` over anything saved, which means a pinned field accepts

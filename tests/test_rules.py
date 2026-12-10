@@ -222,3 +222,47 @@ def test_a_plain_pause_is_still_reported_as_a_pause(rules):
 
     finding = next(f for f in diagnosis.findings if f.ailment is Ailment.UNEXPECTEDLY_PAUSED)
     assert finding.detail == "paused (stoppedUP)"
+
+
+def test_a_torrent_whose_tracker_list_could_not_be_read_is_skipped(rules):
+    """Q-06: an empty list from a failed call must not diagnose as healthy."""
+    from conftest import make_torrent
+
+    from stallarr.diagnosis.rules import should_skip
+
+    torrent = make_torrent(trackers=[])
+    torrent.trackers_known = False
+    assert should_skip(torrent, rules, set()) == "tracker list unavailable this scan"
+
+
+# --- E-04: one dead tracker does not condemn a multi-tracker torrent ----------------
+
+
+def test_one_unregistered_tracker_with_another_working_is_not_unregistered(rules):
+    from conftest import make_torrent
+
+    from stallarr.diagnosis.rules import diagnose_local
+    from stallarr.models import TrackerEntry
+
+    torrent = make_torrent(
+        trackers=[
+            TrackerEntry(url="https://dead.example/announce", status=4, message="Torrent not registered"),
+            TrackerEntry(url="https://alive.example/announce", status=2, num_seeds=3),
+        ]
+    )
+    diagnosis = diagnose_local(torrent, rules)
+    assert Ailment.UNREGISTERED not in diagnosis.ailments
+
+
+def test_the_only_tracker_saying_unregistered_still_condemns(rules):
+    from conftest import make_torrent
+
+    from stallarr.diagnosis.rules import diagnose_local
+    from stallarr.models import TrackerEntry
+
+    torrent = make_torrent(
+        trackers=[TrackerEntry(url="https://dead.example/announce", status=4, message="Torrent not registered")]
+    )
+    diagnosis = diagnose_local(torrent, rules)
+    assert diagnosis.primary.ailment is Ailment.UNREGISTERED
+    assert diagnosis.primary.source == "announce"

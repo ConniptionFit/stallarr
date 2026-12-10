@@ -173,9 +173,10 @@ async def test_the_clock_is_not_restarted_by_every_scan():
     assert time.time() - row["first_at"] > 47 * 3600
 
 
-async def test_a_prior_verdict_in_history_counts_towards_the_soak():
-    """A restart or upgrade must not hand every known-dead torrent a fresh
-    24 hours: history already proves how long the verdict has stood."""
+async def test_a_prior_verdict_in_history_does_not_shorten_the_soak():
+    """E-01: history cannot tell an earlier, cleared episode from this one, so a
+    flicker inside the retention window used to skip the soak. The condemned
+    table survives restarts; a new row starts now."""
     client, d = FakeClient(), diagnosis()
     await db.add_history(
         infohash=d.torrent.infohash, name=d.torrent.name, ailment="unregistered", action="escalate"
@@ -188,7 +189,8 @@ async def test_a_prior_verdict_in_history_counts_towards_the_soak():
 
     results = await reap(client, [d], cfg(), {"seedpool": 100})
 
-    assert len(results) == 1 and results[0][1].ok
+    assert results == []
+    assert client.deleted == []
 
 
 # --- the circuit breaker ------------------------------------------------------
@@ -493,3 +495,232 @@ async def test_nothing_is_reported_when_the_share_is_believable():
     doomed = [diagnosis(f"R{i}") for i in range(3)]
 
     assert breaker_report(doomed, {"seedpool": 100}, 0.10) == {}
+
+
+# --- WP-4: a verdict from a lookup is not enough on its own -----------------------
+
+
+def by_lookup(d: Diagnosis) -> Diagnosis:
+    d.findings = [Finding(Ailment.UNREGISTERED, "tracker lookup said gone", source="lookup")]
+    return d
+
+
+async def control_ok(_tracker: str):
+    return None
+
+
+async def control_broken(_tracker: str):
+    return "a control lookup of a healthy torrent did not come back as existing"
+
+
+async def test_a_lookup_verdict_waits_for_this_scans_confirmation():
+    """E-02: no fresh "gone" answer in the deleting scan means wait."""
+    client, d = FakeClient(), by_lookup(diagnosis())
+    totals = {"seedpool": 100}
+    await reap(client, [d], cfg(), totals)
+    await age(d.torrent.infohash, 48)
+
+    results = await reap(client, [d], cfg(), totals, confirmed=set(), control=control_ok)
+
+    assert results == [] and client.deleted == []
+
+
+async def test_a_confirmed_lookup_verdict_with_a_working_control_is_deleted():
+    client, d = FakeClient(), by_lookup(diagnosis())
+    totals = {"seedpool": 100}
+    await reap(client, [d], cfg(), totals)
+    await age(d.torrent.infohash, 48)
+
+    results = await reap(
+        client, [d], cfg(), totals, confirmed={d.torrent.infohash}, control=control_ok
+    )
+
+    assert len(results) == 1 and results[0][1].ok
+    assert client.deleted == [(d.torrent.infohash, False)]
+
+
+async def test_a_failed_control_lookup_blocks_the_tracker_and_says_so():
+    """E-03: a lookup that says "gone" about everything lands near the sick
+    share of the library, far under the breaker's limit."""
+    client, d = FakeClient(), by_lookup(diagnosis())
+    totals = {"seedpool": 100}
+    blocks: list = []
+    await reap(client, [d], cfg(), totals)
+    await age(d.torrent.infohash, 48)
+
+    results = await reap(
+        client, [d], cfg(), totals, confirmed={d.torrent.infohash}, control=control_broken, blocks=blocks
+    )
+
+    assert results == [] and client.deleted == []
+    assert blocks and blocks[0]["tracker"] == "seedpool" and "control" in blocks[0]["reason"]
+
+
+async def test_no_control_lookup_available_fails_closed():
+    client, d = FakeClient(), by_lookup(diagnosis())
+    totals = {"seedpool": 100}
+    await reap(client, [d], cfg(), totals)
+    await age(d.torrent.infohash, 48)
+
+    results = await reap(client, [d], cfg(), totals, confirmed={d.torrent.infohash})
+
+    assert results == []
+
+
+async def test_an_announce_verdict_needs_neither():
+    """The tracker's own message is its own voice; the soak and breaker apply."""
+    client, d = FakeClient(), diagnosis()
+    results = await soak(client, d, cfg(), {"seedpool": 100})
+    assert len(results) == 1 and results[0][1].ok
+
+
+async def test_the_control_lookup_runs_once_per_tracker():
+    client = FakeClient()
+    batch = [by_lookup(diagnosis(f"R{i}")) for i in range(3)]
+    totals = {"seedpool": 100}
+    await reap(client, batch, cfg(), totals)
+    for d in batch:
+        await age(d.torrent.infohash, 48)
+    calls = []
+
+    async def control(tracker):
+        calls.append(tracker)
+
+    await reap(
+        client, batch, cfg(), totals, confirmed={d.torrent.infohash for d in batch}, control=control
+    )
+    assert calls == ["seedpool"]
+
+
+# --- E-06: cross-seeds ---------------------------------------------------------------
+
+
+async def test_files_are_kept_when_another_torrent_shares_the_content():
+    client, d = FakeClient(), diagnosis()
+    d.torrent.content_path = "/downloads/Some.Release-GRP"
+    other = diagnosis("Other.Name", tracker="other", host="other.example")
+    other.torrent.content_path = "/downloads/Some.Release-GRP"
+
+    # `soak` would not pass `other` in; run the two scans by hand.
+    config = cfg(delete_unregistered_files=True)
+    await reap(client, [d], config, {"seedpool": 100}, torrents=[d.torrent, other.torrent])
+    await age(d.torrent.infohash, 48)
+    results = await reap(client, [d], config, {"seedpool": 100}, torrents=[d.torrent, other.torrent])
+
+    assert results[0][1].ok and "files kept" in results[0][1].message
+    assert client.deleted == [(d.torrent.infohash, False)]
+
+
+async def test_files_are_deleted_when_nothing_shares_the_content():
+    client, d = FakeClient(), diagnosis()
+    d.torrent.content_path = "/downloads/Some.Release-GRP"
+    config = cfg(delete_unregistered_files=True)
+    await reap(client, [d], config, {"seedpool": 100}, torrents=[d.torrent])
+    await age(d.torrent.infohash, 48)
+    await reap(client, [d], config, {"seedpool": 100}, torrents=[d.torrent])
+    assert client.deleted == [(d.torrent.infohash, True)]
+
+
+# --- E-07: partial results survive a failure -------------------------------------------
+
+
+async def test_a_bookkeeping_error_after_the_delete_is_not_a_failure(monkeypatch):
+    client, d = FakeClient(), diagnosis()
+    await reap(client, [d], cfg(), {"seedpool": 100})
+    await age(d.torrent.infohash, 48)
+
+    async def broken(**_kw):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(db, "record_deletion", broken)
+    results = await reap(client, [d], cfg(), {"seedpool": 100})
+
+    assert results[0][1].ok and client.deleted
+
+
+async def test_one_torrents_failure_does_not_lose_the_others(monkeypatch):
+    client = FakeClient()
+    batch = [diagnosis(f"R{i}") for i in range(3)]
+    totals = {"seedpool": 100}
+    await reap(client, batch, cfg(delete_max_tracker_fraction=1.0), totals)
+    for d in batch:
+        await age(d.torrent.infohash, 48)
+
+    import importlib
+
+    reap_module = importlib.import_module("stallarr.recovery.reap")
+
+    real = reap_module._delete
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(reap_module, "_delete", flaky)
+    results = await reap(client, batch, cfg(delete_max_tracker_fraction=1.0), totals)
+
+    assert len(results) == 3
+    assert sum(1 for _d, r in results if r.ok) == 2
+
+
+# --- E-09: a dry-run preview is logged once per soak window ----------------------------
+
+
+async def test_a_dry_run_preview_is_not_repeated_every_scan():
+    import importlib
+
+    reap_module = importlib.import_module("stallarr.recovery.reap")
+
+    reap_module._previewed.clear()
+    client, d = FakeClient(), diagnosis()
+    config = cfg(dry_run=True)
+    await reap(client, [d], config, {"seedpool": 100})
+    await age(d.torrent.infohash, 48)
+
+    first = await reap(client, [d], config, {"seedpool": 100})
+    second = await reap(client, [d], config, {"seedpool": 100})
+
+    assert len(first) == 1 and first[0][1].dry_run
+    assert second == []
+    assert client.deleted == []
+
+
+# --- db: the verdict outlives the scan that reached it --------------------------------
+
+
+async def test_a_gone_verdict_persists_until_an_exists_answer():
+    await asyncio.to_thread(db._exec, "DELETE FROM tracker_checks", ())
+    await db.mark_verified("a" * 40, False)
+    first = (await db.gone_map())["a" * 40]
+    await asyncio.sleep(1.1)
+    await db.mark_verified("a" * 40, False)  # a second "gone" never moves the start
+    assert (await db.gone_map())["a" * 40] == first
+
+    await db.mark_verified("a" * 40, True)
+    assert "a" * 40 not in await db.gone_map()
+
+
+async def test_clear_gone_forgets_the_verdict():
+    await db.mark_verified("b" * 40, False)
+    await db.clear_gone("b" * 40)
+    assert "b" * 40 not in await db.gone_map()
+
+
+def test_old_exports_are_pruned_and_new_ones_kept(tmp_path):
+    from stallarr.recovery.reap import prune_graveyard
+
+    old = tmp_path / ("a" * 40 + ".torrent")
+    new = tmp_path / ("b" * 40 + ".torrent")
+    old.write_bytes(b"d")
+    new.write_bytes(b"d")
+    import os
+
+    os.utime(old, (time.time() - 40 * 86400,) * 2)
+    config = cfg(delete_export_dir=str(tmp_path), delete_export_retention_days=30)
+
+    assert prune_graveyard(config) == 1
+    assert not old.exists() and new.exists()
+    assert prune_graveyard(cfg(delete_export_dir=str(tmp_path))) == 0  # 0 keeps forever

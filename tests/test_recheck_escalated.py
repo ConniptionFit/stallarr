@@ -153,7 +153,7 @@ async def test_only_a_real_answer_marks_a_torrent_checked():
     diagnosis = Diagnosis(torrent=torrent("one"))
 
     # No plugin at all is the simplest form of "no answer available".
-    assert await enrich(diagnosis, None, RuleConfig()) is False
+    assert await enrich(diagnosis, None, RuleConfig()) is None
 
 
 async def test_a_tracker_answer_is_recorded_and_then_suppresses_the_re_check():

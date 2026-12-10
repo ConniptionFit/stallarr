@@ -8,6 +8,7 @@ starts life on a home LAN and a terrible one anywhere else.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -92,7 +93,7 @@ def _session_subject(secret: str, token: str) -> str | None:
         return None
     if expires < time.time():
         return None
-    if not hmac.compare_digest(_sign(secret, expires, subject), token):
+    if not hmac.compare_digest(_sign(secret, expires, subject).encode("utf-8"), token.encode("utf-8")):
         return None
     return subject
 
@@ -131,6 +132,7 @@ def _issue_session(response: Response, request: Request, web_cfg, subject: str) 
 
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api")
+    _config_lock = asyncio.Lock()
     guarded = [Depends(require_auth)]
 
     # --- auth -----------------------------------------------------------------
@@ -167,10 +169,8 @@ def build_router() -> APIRouter:
             return {"ok": True, "detail": "password login is disabled"}
 
         supplied = str(payload.get("password", ""))
-        if not hmac.compare_digest(supplied, expected):
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
             # Slow brute force down without holding a worker for long.
-            import asyncio
-
             await asyncio.sleep(1.0)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "incorrect password")
 
@@ -411,14 +411,22 @@ def build_router() -> APIRouter:
     @router.put("/config", dependencies=guarded)
     async def put_config(request: Request, payload: dict = Body(...)) -> dict:
         service = _service(request)
-        merged = _merge(service.cfg.model_dump(mode="json"), payload)
-        try:
-            new_cfg = Config.model_validate(merged)
-        except Exception as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {exc}") from exc
+        async with _config_lock:
+            merged = _merge(service.cfg.model_dump(mode="json"), payload)
+            try:
+                new_cfg = Config.model_validate(merged)
+            except Exception as exc:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {exc}") from exc
 
-        config_module.save(new_cfg)
-        await service.reload()
+            problems = config_module.url_problems(new_cfg)
+            if problems:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid config: " + "; ".join(problems))
+
+            try:
+                config_module.save(new_cfg)
+            except config_module.ConfigReadOnly as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            await service.reload()
         # An env-pinned field is reapplied by load(), so a save that touched one
         # silently did nothing. Say so instead of reporting a clean success.
         ignored = _pinned_in_payload(payload)
@@ -594,6 +602,7 @@ _SECRET_FIELDS = (
     "password",
     "api_key",
     "passkey",
+    "rsskey",
     "cookie",
     # Covers session_secret and oidc_client_secret alike. Deliberately the bare
     # word: the specific-name version of this list is what let ntfy_token

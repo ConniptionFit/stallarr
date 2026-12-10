@@ -66,6 +66,8 @@ class TorrentClient(Protocol):
         skip_checking: bool = False,
         paused: bool = False,
         use_auto_tmm: bool = False,
+        unlimited_share: bool = False,
+        content_layout: str = "",
     ) -> None: ...
 
     async def delete(self, infohash: str, delete_files: bool = False) -> None: ...

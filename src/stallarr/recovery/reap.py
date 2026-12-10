@@ -14,7 +14,14 @@ library at once. So:
   * **A soak period.** A torrent must have been *continuously* unregistered for
     `delete_min_age_hours` (`db.condemned`, cleared the moment the verdict
     lifts). A single bad scan can never delete anything, because the verdict has
-    to still be there hours later.
+    to still be there hours later. A new row always starts at "now": history
+    cannot tell an earlier, cleared episode from this one.
+  * **A verdict from a lookup is confirmed again first.** An announce message is
+    the tracker's own voice; an empty or 404 lookup is an inference. A
+    lookup-sourced torrent whose soak has elapsed is asked once more in the
+    deleting scan, and a *control lookup* of a healthy torrent on the same
+    tracker must still answer "exists" - otherwise the lookup itself is broken
+    (the circuit breaker cannot see that: only sick torrents are ever looked up).
   * **A circuit breaker.** If more than `delete_max_tracker_fraction` of one
     tracker's torrents are unregistered in the same scan, nothing on that
     tracker is touched. Past that share the likeliest explanation is the
@@ -41,11 +48,12 @@ import json
 import logging
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from pathlib import Path
 
 from ..clients.base import ClientError, TorrentClient
 from ..config import DATA_DIR, RecoveryConfig
-from ..models import ActionKind, ActionResult, Ailment, Diagnosis
+from ..models import ActionKind, ActionResult, Ailment, Diagnosis, Torrent
 from ..utils import human_bytes
 
 log = logging.getLogger(__name__)
@@ -134,17 +142,40 @@ def tripped_breakers(
     return set(breaker_report(diagnoses, totals, fraction))
 
 
+ControlLookup = Callable[[str], Awaitable[str | None]]
+"""Given a tracker, returns None when a lookup of a known-good torrent still
+works, else the reason it cannot be trusted."""
+
+#: Dry-run previews already logged: infohash -> when. One line per torrent per
+#: soak window, not one per scan (E-09).
+_previewed: dict[str, float] = {}
+
+
+def lookup_sourced(diagnosis: Diagnosis) -> bool:
+    return bool(diagnosis.primary and diagnosis.primary.source == "lookup")
+
+
 async def reap(
     client: TorrentClient,
     diagnoses: list[Diagnosis],
     cfg: RecoveryConfig,
     totals: dict[str, int],
+    *,
+    torrents: Iterable[Torrent] = (),
+    confirmed: Collection[str] = frozenset(),
+    control: ControlLookup | None = None,
+    blocks: list[dict[str, object]] | None = None,
 ) -> list[tuple[Diagnosis, ActionResult]]:
     """Delete what has been confirmed gone for long enough.
 
     Always keeps `db.condemned` in step with what is unregistered right now,
     even when deleting is switched off — so the soak period reflects how long
     the verdict has actually stood, not how long the feature has been enabled.
+
+    `torrents` is every torrent in the client, for the cross-seed guard.
+    `confirmed` is the set of infohashes a lookup answered "gone" for *in this
+    scan*; a lookup-sourced torrent not in it waits. `control` runs the control
+    lookup for a tracker. Failures partway return what was already done.
     """
     from .. import db
 
@@ -179,20 +210,84 @@ async def reap(
     if waiting > 0:
         log.info("%d unregistered torrent(s) still inside the %dh soak period", waiting, cfg.delete_min_age_hours)
 
+    everyone = list(torrents)
     results: list[tuple[Diagnosis, ActionResult]] = []
-    for diagnosis in ready[: max(cfg.delete_max_per_scan, 0)]:
-        results.append((diagnosis, await _delete(client, diagnosis, cfg, ages)))
+    controls: dict[str, str | None] = {}
+    for diagnosis in ready:
+        if len(results) >= max(cfg.delete_max_per_scan, 0):
+            break
+        tracker = tracker_of(diagnosis)
+        if lookup_sourced(diagnosis):
+            # The verdict came from a lookup, so it needs this scan's own
+            # "gone" answer and a lookup that provably still works.
+            if diagnosis.torrent.infohash not in confirmed:
+                continue
+            if tracker not in controls:
+                controls[tracker] = (
+                    await control(tracker) if control else "no control lookup available"
+                )
+                if controls[tracker] is not None and blocks is not None:
+                    blocks.append(
+                        {
+                            "tracker": tracker,
+                            "condemned": sum(1 for d in doomed if tracker_of(d) == tracker),
+                            "total": totals.get(tracker, 0),
+                            "fraction": None,
+                            "limit": cfg.delete_max_tracker_fraction,
+                            "reason": f"lookup cannot be trusted: {controls[tracker]}",
+                        }
+                    )
+                if controls[tracker] is not None:
+                    log.error("not deleting on %s: %s", tracker, controls[tracker])
+            if controls[tracker] is not None:
+                continue
+        try:
+            result = await _delete(client, diagnosis, cfg, ages, everyone)
+        except Exception as exc:
+            log.exception("deleting %s failed", diagnosis.torrent.name[:60])
+            result = ActionResult(ActionKind.DELETE, False, f"delete failed: {exc}")
+        if result.dry_run:
+            last = _previewed.get(diagnosis.torrent.infohash, 0.0)
+            if now - last < max(soak, 3600):
+                continue
+            _previewed[diagnosis.torrent.infohash] = now
+        results.append((diagnosis, result))
     return results
 
 
+def shared_content(torrent: Torrent, others: Iterable[Torrent]) -> bool:
+    """Does another torrent in the client keep its files at the same path?
+
+    A cross-seed of the same release usually points at the same content, so
+    deleting one torrent's files would break the other's seeding (E-06).
+    """
+    path = (torrent.content_path or "").rstrip("/\\")
+    if not path:
+        return False
+    return any(
+        o.infohash != torrent.infohash and (o.content_path or "").rstrip("/\\") == path
+        for o in others
+    )
+
+
 async def _delete(
-    client: TorrentClient, diagnosis: Diagnosis, cfg: RecoveryConfig, ages: dict[str, int]
+    client: TorrentClient,
+    diagnosis: Diagnosis,
+    cfg: RecoveryConfig,
+    ages: dict[str, int],
+    others: Iterable[Torrent] = (),
 ) -> ActionResult:
     from .. import db
 
     torrent = diagnosis.torrent
     held = (time.time() - ages[torrent.infohash]) / 3600
-    what = f"{human_bytes(torrent.size)} of data" if cfg.delete_unregistered_files else "the torrent only"
+    delete_files = cfg.delete_unregistered_files
+    cross_seed = delete_files and shared_content(torrent, others)
+    if cross_seed:
+        delete_files = False
+    what = f"{human_bytes(torrent.size)} of data" if delete_files else "the torrent only"
+    if cross_seed:
+        what += " (files kept: another torrent in the client uses the same content)"
 
     if cfg.dry_run:
         return ActionResult(
@@ -207,7 +302,7 @@ async def _delete(
     export_path = ""
     if cfg.delete_export_torrents:
         try:
-            export_path = await export_torrent_file(client, diagnosis, cfg)
+            export_path = await export_torrent_file(client, diagnosis, cfg, files_deleted=delete_files)
         except (ClientError, OSError) as exc:
             # Cancel this torrent's deletion rather than proceed unrecorded.
             # It stays condemned and will be retried next scan, so a permanent
@@ -219,34 +314,64 @@ async def _delete(
             )
 
     try:
-        await client.delete(torrent.infohash, delete_files=cfg.delete_unregistered_files)
+        await client.delete(torrent.infohash, delete_files=delete_files)
     except ClientError as exc:
         return ActionResult(ActionKind.DELETE, False, f"client refused the delete: {exc}")
 
     reason = diagnosis.primary.detail if diagnosis.primary else "unregistered"
-    # Permanent, and outside `history`'s retention window: this is the one
-    # event that still needs an answer long after the logs have rolled.
-    await db.record_deletion(
-        infohash=torrent.infohash,
-        name=torrent.name,
-        tracker=tracker_of(diagnosis),
-        size=torrent.size,
-        files_deleted=cfg.delete_unregistered_files,
-        reason=reason,
-        condemned_at=ages[torrent.infohash],
-        export_path=export_path,
-    )
-
-    # Only once the client has confirmed, and only this torrent's row — clearing
-    # the ledger wholesale would restart every other torrent's soak period.
-    await db.clear_attempts(torrent.infohash)
-    await db.reprieve(torrent.infohash)
+    # The client has deleted it. From here a bookkeeping error is logged, never
+    # turned into a failure: the result below is what tells the caller to stop
+    # treating this torrent as present (E-07).
+    try:
+        # Permanent, and outside `history`'s retention window: this is the one
+        # event that still needs an answer long after the logs have rolled.
+        await db.record_deletion(
+            infohash=torrent.infohash,
+            name=torrent.name,
+            tracker=tracker_of(diagnosis),
+            size=torrent.size,
+            files_deleted=delete_files,
+            reason=reason,
+            condemned_at=ages[torrent.infohash],
+            export_path=export_path,
+        )
+        # Only once the client has confirmed, and only this torrent's row —
+        # clearing the ledger wholesale would restart every other torrent's soak.
+        await db.clear_attempts(torrent.infohash)
+        await db.reprieve(torrent.infohash)
+        await db.clear_gone(torrent.infohash)
+    except Exception:
+        log.exception("deleted %s but could not record it", torrent.name[:60])
     kept = f", .torrent kept at {export_path}" if export_path else ""
     return ActionResult(
         ActionKind.DELETE,
         True,
         f"deleted ({what}) — {reason}, confirmed for {held:.0f}h{kept}",
     )
+
+
+def prune_graveyard(cfg: RecoveryConfig) -> int:
+    """Delete exported .torrent files (and their .json) older than the retention
+    window. Exports embed the announce passkey, so they should not live forever.
+    Returns how many files were removed; 0 days keeps everything."""
+    if cfg.delete_export_retention_days <= 0:
+        return 0
+    directory = Path(cfg.delete_export_dir or "graveyard")
+    if not directory.is_absolute():
+        directory = DATA_DIR / directory
+    if not directory.is_dir():
+        return 0
+    cutoff = time.time() - cfg.delete_export_retention_days * 86400
+    removed = 0
+    for path in directory.iterdir():
+        if path.suffix in (".torrent", ".json"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                log.debug("could not prune %s", path, exc_info=True)
+    return removed
 
 
 async def export_torrent_file(

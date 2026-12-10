@@ -172,6 +172,11 @@ CREATE INDEX IF NOT EXISTS idx_discovered_at ON discovered (grabbed_at DESC);
 #: their own idempotent step or they only ever exist on fresh installs.
 _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("condemned", "size", "INTEGER NOT NULL DEFAULT 0"),
+    # When a tracker lookup first said "no such torrent" for this infohash,
+    # cleared by any later "exists" answer or a healthy scan. Escalated torrents
+    # are not re-asked every scan, so without this the verdict would vanish on
+    # the next scan and the soak would restart (E-02).
+    ("tracker_checks", "gone_since", "INTEGER"),
     # Library totals, so the trend can show upload earned per day rather than
     # only counts of problems.
     ("scan_snapshots", "uploaded", "INTEGER NOT NULL DEFAULT 0"),
@@ -463,13 +468,43 @@ async def prune_history(retention_days: int) -> None:
 # --- tracker verification -----------------------------------------------------
 
 
-async def mark_verified(infohash: str) -> None:
-    """Record that the tracker answered a lookup for this torrent just now."""
+async def mark_verified(infohash: str, exists: bool = True) -> None:
+    """Record that the tracker answered a lookup for this torrent just now.
+
+    `exists` is the answer. "Exists" clears a standing "gone" verdict; "gone"
+    starts one if there is none (and never moves an existing start date, which
+    is what the soak period measures).
+    """
+    now = int(time.time())
+    if exists:
+        await asyncio.to_thread(
+            _exec,
+            "INSERT INTO tracker_checks (infohash, checked_at, gone_since) VALUES (?, ?, NULL) "
+            "ON CONFLICT(infohash) DO UPDATE SET checked_at = excluded.checked_at, gone_since = NULL",
+            (infohash, now),
+        )
+    else:
+        await asyncio.to_thread(
+            _exec,
+            "INSERT INTO tracker_checks (infohash, checked_at, gone_since) VALUES (?, ?, ?) "
+            "ON CONFLICT(infohash) DO UPDATE SET checked_at = excluded.checked_at, "
+            "gone_since = COALESCE(tracker_checks.gone_since, excluded.gone_since)",
+            (infohash, now, now),
+        )
+
+
+async def gone_map() -> dict[str, int]:
+    """infohash -> when a lookup first said the site no longer has it."""
+    rows = await asyncio.to_thread(
+        _rows, "SELECT infohash, gone_since FROM tracker_checks WHERE gone_since IS NOT NULL", ()
+    )
+    return {r["infohash"]: int(r["gone_since"]) for r in rows}
+
+
+async def clear_gone(infohash: str) -> None:
+    """Forget a standing "gone" verdict, e.g. once the torrent is seen healthy."""
     await asyncio.to_thread(
-        _exec,
-        "INSERT INTO tracker_checks (infohash, checked_at) VALUES (?, ?) "
-        "ON CONFLICT(infohash) DO UPDATE SET checked_at = excluded.checked_at",
-        (infohash, int(time.time())),
+        _exec, "UPDATE tracker_checks SET gone_since = NULL WHERE infohash = ?", (infohash,)
     )
 
 
@@ -515,14 +550,11 @@ def _condemn_sync(infohash: str, name: str, tracker: str, size: int) -> int:
             conn.commit()
             return int(row["first_at"])
 
-        # No live record. History may still show when this verdict was first
-        # reached — real evidence of how long it has stood, and worth more than
-        # restarting the clock because stallarr was upgraded or restarted.
-        seen = conn.execute(
-            "SELECT MIN(ts) AS first FROM history WHERE infohash = ? AND ailment = ?",
-            (infohash, "unregistered"),
-        ).fetchone()
-        first_at = int(seen["first"]) if seen and seen["first"] else now
+        # A new row always starts now. The table survives restarts, so there is
+        # nothing to recover from history, and history cannot tell an earlier,
+        # cleared episode from this one: back-dating from it let a second
+        # flicker inside the retention window skip the soak entirely (E-01).
+        first_at = now
         conn.execute(
             "INSERT INTO condemned (infohash, name, tracker, first_at, size) VALUES (?, ?, ?, ?, ?)",
             (infohash, name, tracker, first_at, size),

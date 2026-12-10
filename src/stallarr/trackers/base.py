@@ -26,6 +26,7 @@ import httpx
 from ..config import TrackerConfig
 from ..models import (
     SeedingRequirement,
+    Torrent,
     TrackerFreeleechEntry,
     TrackerHealth,
     TrackerListing,
@@ -119,7 +120,7 @@ class TrackerPlugin:
     #: built from this, so a UNIT3D site stops showing cookie boxes it will
     #: never look at — and a new plugin gets the right form with no frontend
     #: change, which is the whole point of the one-file rule.
-    credential_fields: tuple[str, ...] = ("api_key", "passkey")
+    credential_fields: tuple[str, ...] = ("api_key", "passkey", "rsskey")
 
     def __init__(self, cfg: TrackerConfig) -> None:
         self.cfg = cfg
@@ -241,6 +242,15 @@ class TrackerPlugin:
         except TrackerError as exc:
             return TrackerHealth(ok=False, detail=str(exc))
         latency = int((time.monotonic() - started) * 1000)
+        # A site that bounces to its login page answers 200 there, so a status
+        # under 400 alone proves nothing: the final URL has to stay on the
+        # path we asked for.
+        if resp.status_code < 400 and resp.url.path.rstrip("/") != "":
+            return TrackerHealth(
+                ok=False,
+                detail=f"redirected to {resp.url.path} (login or maintenance page?)",
+                latency_ms=latency,
+            )
         ok = resp.status_code < 400
         return TrackerHealth(ok=ok, detail=f"HTTP {resp.status_code}", latency_ms=latency)
 
@@ -254,11 +264,21 @@ class TrackerPlugin:
         """
         return None
 
-    async def torrent_info(self, infohash: str) -> TrackerTorrentInfo | None:
-        """What the site knows about this infohash, or None if unknown/unsupported."""
+    async def torrent_info(
+        self, infohash: str, *, torrent: Torrent | None = None
+    ) -> TrackerTorrentInfo | None:
+        """What the site knows about this torrent, or None if unknown/unsupported.
+
+        `exists=False` means the site *said* the torrent is gone. A timeout, an
+        unexpected page or an empty search is "could not determine": return
+        `exists=None` (or raise TrackerError), never False. Deleting a user's
+        torrent rests on this answer.
+        """
         return None
 
-    async def fetch_torrent_file(self, infohash: str) -> bytes | None:
+    async def fetch_torrent_file(
+        self, infohash: str, *, torrent: Torrent | None = None
+    ) -> bytes | None:
         """Raw .torrent bytes for re-adding a broken torrent."""
         return None
 

@@ -34,7 +34,8 @@ def test_pinning_report_matches_what_load_actually_applies(monkeypatch):
     pinned = config_module.env_pinned_paths()
 
     assert applied["qbittorrent"]["url"] == "http://pinned:8080"
-    assert applied["scan_interval_minutes"] == 3
+    # raw strings: pydantic coerces by field type at validation (E-30)
+    assert applied["scan_interval_minutes"] == "3"
     assert set(pinned) == {"qbittorrent.url", "scan_interval_minutes"}
 
 
@@ -50,3 +51,17 @@ def test_saving_an_unpinned_field_reports_nothing(monkeypatch):
     monkeypatch.setenv("STALLARR_QBIT_URL", "http://pinned:8080")
 
     assert _pinned_in_payload({"qbittorrent": {"username": "powers"}}) == []
+
+
+def test_numeric_looking_secret_survives_startup(monkeypatch, tmp_path):
+    """E-30: STALLARR_QBIT_PASSWORD=12345678 used to become an int and crash."""
+    for value in ("12345678", "yes", "0", "1", "no"):
+        monkeypatch.setenv("STALLARR_QBIT_PASSWORD", value)
+        cfg = config_module.Config.model_validate(config_module._apply_env({}))
+        assert cfg.qbittorrent.password == value
+
+
+def test_env_values_still_coerce_by_field_type(monkeypatch):
+    monkeypatch.setenv("STALLARR_SCAN_INTERVAL_MINUTES", "3")
+    cfg = config_module.Config.model_validate(config_module._apply_env({}))
+    assert cfg.scan_interval_minutes == 3

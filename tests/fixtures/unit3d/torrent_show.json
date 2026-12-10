@@ -1,0 +1,23 @@
+{
+  "type": "torrent",
+  "id": "4821",
+  "attributes": {
+    "name": "Some.Show.S01.1080p.WEB-DL-GRP",
+    "release_year": 2024,
+    "category": "TV",
+    "type": "WEB-DL",
+    "resolution": "1080p",
+    "size": 10737418240,
+    "num_file": 12,
+    "freeleech": "100%",
+    "double_upload": false,
+    "internal": false,
+    "featured": false,
+    "seeders": 4,
+    "leechers": 6,
+    "times_completed": 120,
+    "created_at": "2024-03-02T10:00:00.000000Z",
+    "download_link": "https://tracker.example/torrent/download/4821.<RSS_KEY>",
+    "details_link": "https://tracker.example/torrents/4821"
+  }
+}
