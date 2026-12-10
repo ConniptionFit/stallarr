@@ -519,15 +519,12 @@ _TRACKER_ENV_FIELDS = (
 
 
 def _coerce(raw: str) -> Any:
-    low = raw.strip().lower()
-    if low in ("true", "yes", "1"):
-        return True
-    if low in ("false", "no", "0"):
-        return False
-    try:
-        return int(raw)
-    except ValueError:
-        return raw
+    """Return the raw string and let pydantic coerce it by the field's type.
+
+    Guessing here turned STALLARR_QBIT_PASSWORD=12345678 into an int, which
+    then failed validation on a string field.
+    """
+    return raw
 
 
 def _assign(data: dict, dotted: str, value: Any) -> None:

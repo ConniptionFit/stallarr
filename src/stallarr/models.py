@@ -42,7 +42,12 @@ class TrackerEntry:
 
     @property
     def host(self) -> str:
-        return (urlparse(self.url).hostname or "").lower()
+        try:
+            return (urlparse(self.url).hostname or "").lower()
+        except ValueError:
+            # urlparse raises on input such as "http://[bad"; one malformed
+            # tracker URL must not abort the scan.
+            return ""
 
     @property
     def is_special(self) -> bool:
