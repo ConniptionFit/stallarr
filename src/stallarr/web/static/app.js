@@ -56,6 +56,47 @@ function toast(message, kind = '') {
   el._t = setTimeout(() => el.classList.add('hidden'), 4200);
 }
 
+/** In-page confirmation (X-07): names what will happen, traps focus, Escape
+ *  cancels, and focus goes back to what opened it. Resolves true or false. */
+function askConfirm(message, okLabel = 'Continue') {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal glass" role="dialog" aria-modal="true" aria-labelledby="modal-msg">
+        <p id="modal-msg" class="modal-msg"></p>
+        <div class="modal-actions">
+          <button type="button" class="ghost" data-act="cancel">Cancel</button>
+          <button type="button" class="primary" data-act="ok"></button>
+        </div>
+      </div>`;
+    overlay.querySelector('#modal-msg').textContent = message;
+    overlay.querySelector('[data-act="ok"]').textContent = okLabel;
+    document.body.appendChild(overlay);
+    const buttons = [...overlay.querySelectorAll('button')];
+    const done = (value) => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.parentNode.removeChild(overlay);
+      if (opener && opener.focus) opener.focus();
+      resolve(value);
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); done(false); }
+      if (event.key === 'Tab') {
+        const first = buttons[0];
+        const last = buttons[buttons.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    overlay.querySelector('[data-act="cancel"]').addEventListener('click', () => done(false));
+    overlay.querySelector('[data-act="ok"]').addEventListener('click', () => done(true));
+    buttons[0].focus();
+  });
+}
+
 const bytes = (n) => {
   if (!n) return '0 B';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -171,6 +212,8 @@ async function boot() {
   state.meta = await api('/meta');
   renderHistoryFilter();
   await Promise.all([loadConfig(), loadPlugins()]);
+  const initialTab = tabFromHash();
+  if (initialTab) selectTab(initialTab, { push: false });
   await refresh();
   state.timer = setInterval(tick, 10000);
 }
@@ -195,19 +238,54 @@ $('#logout').addEventListener('click', async () => {
 });
 
 $('#logout-all').addEventListener('click', async () => {
-  if (!window.confirm('Sign out every browser, including this one?')) return;
+  if (!(await askConfirm('Sign out every browser, including this one?', 'Sign out everywhere'))) return;
   await api('/auth/logout-all', { method: 'POST' });
   location.reload();
 });
 
 // --- tabs -------------------------------------------------------------------
 
-$$('.tab').forEach((tab) => tab.addEventListener('click', () => {
-  $$('.tab').forEach((t) => t.classList.toggle('active', t === tab));
-  state.activeTab = tab.dataset.tab;
-  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${state.activeTab}`));
+function selectTab(name, { focus = false, push = true } = {}) {
+  const tab = $$('.tab').find((t) => t.dataset.tab === name);
+  if (!tab) return;
+  $$('.tab').forEach((t) => {
+    const on = t === tab;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+    t.tabIndex = on ? 0 : -1;
+  });
+  state.activeTab = name;
+  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
+  if (push && location.hash !== `#/${name}`) history.pushState(null, '', `#/${name}`);
+  if (focus) tab.focus();
   refresh();
-}));
+}
+
+$$('.tab').forEach((tab, index, all) => {
+  tab.setAttribute('role', 'tab');
+  tab.addEventListener('click', () => selectTab(tab.dataset.tab));
+  tab.addEventListener('keydown', (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      selectTab(all[event.key === 'Home' ? 0 : all.length - 1].dataset.tab, { focus: true });
+    } else if (step) {
+      event.preventDefault();
+      selectTab(all[(index + step + all.length) % all.length].dataset.tab, { focus: true });
+    }
+  });
+});
+document.querySelector('.tabs').setAttribute('role', 'tablist');
+
+/** The tab is in the URL (#/torrents), so reload, bookmarks and Back work. */
+function tabFromHash() {
+  const name = location.hash.replace(/^#\/?/, '').split(/[/?]/)[0];
+  return $$('.tab').some((t) => t.dataset.tab === name) ? name : null;
+}
+window.addEventListener('popstate', () => {
+  const name = tabFromHash();
+  if (name && name !== state.activeTab) selectTab(name, { push: false });
+});
 
 // --- dashboard --------------------------------------------------------------
 
@@ -237,7 +315,17 @@ function refresh() {
  *  Every refresh asks qBittorrent for its whole torrent list on the Torrents
  *  and Seeding tabs; a dashboard left open in a hidden tab did that all day. */
 function tick() {
-  if (!document.hidden) refresh();
+  if (document.hidden) return;
+  // Rebuilding a table under the pointer or the keyboard loses selection and
+  // focus and moves rows (X-08). Skip while someone is using one.
+  const active = document.activeElement;
+  const inTable = active && active.closest
+    && active.closest('table, #plugin-detail, #settings-form, .modal');
+  if (inTable || document.querySelector('table:hover, .modal')) return;
+  // Torrents and Seeding sweep the whole client: every third tick (30 s).
+  state.ticks = (state.ticks || 0) + 1;
+  if (['torrents', 'seeding'].includes(state.activeTab) && state.ticks % 3) return;
+  refresh();
 }
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.timer) refresh();
@@ -292,12 +380,27 @@ async function refreshOnce() {
       if (!editing) renderPlugins(status);
       renderProwlarrLast(status.prowlarr);
       await loadTrackerStats();
+      await loadUnmatchedHosts();
     }
     if (state.activeTab === 'seeding') await loadSeeding();
     if (state.activeTab === 'discover') await loadDiscover();
+    state.lastOk = Date.now();
+    setConnection(true);
   } catch (err) {
-    if (err.message !== 'authentication required') toast(err.message, 'bad');
+    if (err.message !== 'authentication required') {
+      setConnection(false, err.message);
+    }
   }
+}
+
+/** Header chip: whether the page can reach stallarr, and how old its data is
+ *  (X-06). Replaces a toast every ten seconds over data of unknown age. */
+function setConnection(ok, detail = '') {
+  const chip = $('#conn-chip');
+  if (ok) { chip.hidden = true; return; }
+  const when = state.lastOk ? new Date(state.lastOk).toLocaleTimeString() : 'never';
+  chip.hidden = false;
+  chip.textContent = `Cannot reach stallarr (${detail}). Data from ${when}. Retrying.`;
 }
 
 /** What each tracker is owed, and what stallarr did about it.
@@ -957,7 +1060,7 @@ $$('[data-bulk]').forEach((btn) => btn.addEventListener('click', async () => {
   const kind = btn.dataset.bulk;
   const hashes = [...state.selected];
   if (!hashes.length) return;
-  if (!confirm(`${label(kind)} ${hashes.length} torrent(s)?`)) return;
+  if (!(await askConfirm(`${label(kind)} ${hashes.length} torrent(s)?`, label(kind)))) return;
 
   btn.disabled = true;
   let ok = 0;
@@ -1119,7 +1222,7 @@ async function loadDiscover() {
     b.max
       ? `Disk: <b>${bytes(b.used)}</b> of ${bytes(b.max)} in <code>${esc(b.category)}</code>`
       : '<span class="pill warn">no disk budget set: grabbing is off</span>',
-    b.free != null ? `${bytes(b.free)} free (floor ${bytes(b.min_free)})` : '',
+    b.free != null ? `<span title="${esc(b.free_scope || '')}">${bytes(b.free)} free (floor ${bytes(b.min_free)}, ${esc(b.free_scope || '')})</span>` : '',
     `up to ${b.max_grabs_per_day} grab(s) per tracker per day`,
     d.freeleech_only ? 'freeleech only' : 'paid downloads allowed',
     d.dry_run ? '<span class="pill warn">dry run</span>' : '',
@@ -1178,12 +1281,15 @@ function renderDiscover() {
         <td class="num">${c.size ? bytes(c.size) : '—'}</td>
         <td>${fl} ${extras}</td>
         <td><button class="tiny" data-grab="${esc(c.tracker)}|${esc(c.torrent_id)}"
+             data-name="${esc(c.name)}" data-size="${c.size ? bytes(c.size) : 'unknown size'}"
              ${canGrab ? '' : 'disabled title="Set a disk budget in Settings first"'}>Grab</button></td>
       </tr>`;
   }).join('');
 
   $$('[data-grab]', body).forEach((btn) => btn.addEventListener('click', async () => {
     const [trackerId, torrentId] = btn.dataset.grab.split('|');
+    // A grab commits disk space and a seeding obligation (R-10).
+    if (!(await askConfirm(`Grab "${btn.dataset.name}" (${btn.dataset.size}) from ${trackerId}? It uses disk space and adds a seeding obligation.`, 'Grab'))) return;
     btn.disabled = true;
     try {
       const res = await api('/discovery/grab', {
@@ -1474,8 +1580,8 @@ function renderTrackerDetail(trackerStatus = {}) {
       : (field.placeholder || (field.name === 'url' ? plugin.default_url : '') || '');
     return `
       <div class="field">
-        <label title="${esc(field.hint || '')}">${esc(field.label)}</label>
-        <input data-field="${field.name}" data-kind="${field.kind || (field.secret ? 'secret' : 'text')}"
+        <label for="f-${field.name}" title="${esc(field.hint || '')}">${esc(field.label)}</label>
+        <input id="f-${field.name}" data-field="${field.name}" data-kind="${field.kind || (field.secret ? 'secret' : 'text')}"
                type="${field.secret ? 'password' : 'text'}" title="${esc(field.hint || '')}"
                value="${esc(shown)}" placeholder="${esc(placeholder)}">
         ${field.secret && isSet && !clearing
@@ -1510,7 +1616,7 @@ function renderTrackerDetail(trackerStatus = {}) {
   const removeBtn = host.querySelector('#remove-tracker');
   if (removeBtn) {
     removeBtn.addEventListener('click', async () => {
-      if (!window.confirm(`Remove ${plugin.name} and its saved credentials?\nA tracker imported from Prowlarr will not be imported again.`)) return;
+      if (!(await askConfirm(`Remove ${plugin.name} and its saved credentials? A tracker imported from Prowlarr will not be imported again.`, 'Remove'))) return;
       try {
         await api(`/trackers/${encodeURIComponent(plugin.id)}`, { method: 'DELETE' });
         delete state.trackerDraft[plugin.id];
@@ -1645,6 +1751,16 @@ $('#save-trackers').addEventListener('click', async () => {
  *  Two kinds of figure sit on each card and are kept visibly apart: what the
  *  *site* says about your account (above the rule) and what your *client* is
  *  doing with that site's torrents (below it). */
+async function loadUnmatchedHosts() {
+  const { hosts } = await api('/unmatched-hosts');
+  $('#unmatched-card').hidden = !hosts.length;
+  $('#unmatched-hosts').innerHTML = hosts.length
+    ? `<table class="table"><thead><tr><th>Announce host</th><th>Torrents</th></tr></thead><tbody>${
+      hosts.map((h) => `<tr><td><code>${esc(h.host)}</code></td><td class="num">${h.torrents}</td></tr>`).join('')
+    }</tbody></table>`
+    : '';
+}
+
 async function loadTrackerStats() {
   const stats = await api('/tracker-stats');
   const entries = Object.entries(stats);
@@ -1785,6 +1901,9 @@ $('#prowlarr-import').addEventListener('click', async () => {
   toast(added || updated
     ? `Added ${added}, updated ${updated} tracker(s)`
     : 'Everything was already up to date', 'good');
+  if ((res.gone_from_prowlarr || []).length) {
+    toast(`No longer in Prowlarr (kept): ${res.gone_from_prowlarr.join(', ')}`, 'warn');
+  }
   state.trackerDraft = {};
   await Promise.all([loadConfig(), loadPlugins()]);
   await saveProwlarrSettings();
@@ -1798,6 +1917,7 @@ async function saveProwlarrSettings() {
     url: payload.url,
     api_key: payload.api_key,
     auto_sync: $('#prowlarr-autosync').checked,
+    enable_new_trackers: $('#prowlarr-enable-new').checked,
     sync_interval_minutes: prowlarrInterval(),
   };
   // Same rule as the settings form: an env-pinned value sent from here would be
@@ -1838,6 +1958,7 @@ $('#prowlarr-interval').addEventListener('change', async () => {
   } catch (err) { toast(err.message, 'bad'); }
 });
 
+$('#prowlarr-enable-new').addEventListener('change', () => $('#prowlarr-autosync').dispatchEvent(new Event('change')));
 $('#prowlarr-autosync').addEventListener('change', async () => {
   try {
     await saveProwlarrSettings();
@@ -1851,6 +1972,7 @@ function renderProwlarrSettings() {
   $('#prowlarr-key').value = '';
   $('#prowlarr-key').placeholder = cfg.api_key === SENTINEL ? 'saved — leave blank to keep' : 'Settings → General';
   $('#prowlarr-autosync').checked = !!cfg.auto_sync;
+  $('#prowlarr-enable-new').checked = !!cfg.enable_new_trackers;
   $('#prowlarr-interval').value = cfg.sync_interval_minutes || 60;
 
   const pinned = state.meta.env_pinned || {};
@@ -1957,7 +2079,7 @@ const SETTINGS_SCHEMA = [
   { path: 'notify.ntfy_username', label: 'ntfy username (optional)' },
   { path: 'notify.ntfy_password', label: 'ntfy password (optional)', type: 'password' },
   { path: 'notify.seeding_digest_enabled', label: 'Digest of torrents needing seeding', type: 'checkbox' },
-  { path: 'notify.min_severity', label: 'Minimum severity (1-3)', type: 'number' },
+  { path: 'notify.min_severity', label: 'Minimum severity to notify', type: 'severity' },
   { path: 'notify.dedupe_hours', label: 'Repeat alert after (hours)', type: 'number' },
 
   { group: 'Web' },
@@ -2016,10 +2138,16 @@ function renderSettings() {
         ${lock}
       </div>`;
     }
+    if (item.type === 'severity') {
+      const opts = [[1, 'Info and above'], [2, 'Warning and above'], [3, 'Critical only']]
+        .map(([n, text]) => `<option value="${n}" ${Number(value) === n ? 'selected' : ''}>${text}</option>`).join('');
+      return `<div class="field ${env ? 'pinned' : ''}"><label for="s-${item.path}">${esc(item.label)}</label>
+        <select id="s-${item.path}" data-path="${item.path}" data-kind="int" ${dis}>${opts}</select>${lock}</div>`;
+    }
     if (item.type === 'select') {
       const opts = item.options.map((o) => `<option ${o === value ? 'selected' : ''}>${o}</option>`).join('');
-      return `<div class="field ${env ? 'pinned' : ''}"><label>${esc(item.label)}</label>
-        <select data-path="${item.path}" ${dis}>${opts}</select>${lock}</div>`;
+      return `<div class="field ${env ? 'pinned' : ''}"><label for="s-${item.path}">${esc(item.label)}</label>
+        <select id="s-${item.path}" data-path="${item.path}" ${dis}>${opts}</select>${lock}</div>`;
     }
     const isSecret = item.type === 'password';
     const shown = isSecret ? (value === SENTINEL ? '' : value ?? '')
@@ -2028,8 +2156,8 @@ function renderSettings() {
     const placeholder = isSecret && value === SENTINEL ? 'saved — leave blank to keep' : '';
     const clearBtn = isSecret && value === SENTINEL && !env
       ? `<button type="button" class="ghost small" data-clear-path="${item.path}">Clear saved value</button>` : '';
-    return `<div class="field ${env ? 'pinned' : ''}"><label>${esc(item.label)}</label>
-      <input type="${type}" data-path="${item.path}" data-kind="${item.type || 'text'}"
+    return `<div class="field ${env ? 'pinned' : ''}"><label for="s-${item.path}">${esc(item.label)}</label>
+      <input id="s-${item.path}" type="${type}" data-path="${item.path}" data-kind="${item.type || 'text'}"
              value="${esc(shown)}" placeholder="${placeholder}" ${dis}>${clearBtn}${lock}</div>`;
   }).join('');
 
@@ -2104,7 +2232,7 @@ async function confirmDeletionChange(patch) {
     ? `Currently condemned:\n${lines.join('\n')}\n${when}`
     : 'Nothing is condemned right now.';
   const what = filesOn ? 'DELETE TORRENTS AND THEIR FILES' : turnedOn ? 'delete unregistered torrents' : 'loosen the deletion guards';
-  if (!window.confirm(`You are about to ${what}.\n\n${summary}\n\nContinue?`)) return false;
+  if (!(await askConfirm(`You are about to ${what}.\n\n${summary}`, 'Continue'))) return false;
   if (filesOn) {
     const typed = window.prompt('Deleted files cannot be recovered. Type DELETE to switch this on.');
     return typed === 'DELETE';
@@ -2123,7 +2251,7 @@ $('#save-settings').addEventListener('click', async () => {
     if (el.disabled) return;
     const path = el.dataset.path;
     if (el.type === 'checkbox') return put(patch, path, el.checked);
-    if (el.tagName === 'SELECT') return put(patch, path, el.value);
+    if (el.tagName === 'SELECT') return put(patch, path, el.dataset.kind === 'int' ? Number(el.value) : el.value);
     if (el.dataset.kind === 'number') {
       // Number('') is 0, and 0 can wipe history or escalate every torrent.
       // An emptied box is refused, never sent as 0.
@@ -2208,7 +2336,22 @@ async function loadLogs() {
   el.scrollTop = scrollTop;
 }
 
-boot().catch((err) => {
-  console.error(err);
-  showLogin();
-});
+/** First load. A service that is starting (HTTP 503) or unreachable is not a
+ *  sign-in problem: say so and keep trying (X-06). */
+async function bootWithRetry() {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await boot();
+      $('#boot-status').hidden = true;
+      return;
+    } catch (err) {
+      console.error(err);
+      if (err.message === 'authentication required') return;
+      const status = $('#boot-status');
+      status.hidden = false;
+      status.textContent = `stallarr is not ready yet (${err.message}). Retrying...`;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(2000 + attempt * 1000, 10000)));
+    }
+  }
+}
+bootWithRetry();

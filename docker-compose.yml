@@ -4,6 +4,19 @@ services:
     image: stallarr:latest
     container_name: stallarr
     restart: unless-stopped
+    # Hardening. If a bind-mounted /config is owned by another user, run as that
+    # user instead: user: "<uid>:<gid>".
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "8383:8383"
     volumes:

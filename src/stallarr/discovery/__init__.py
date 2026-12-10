@@ -45,6 +45,8 @@ class Discovery:
         self.running = False
         self._listings: dict[str, list[TrackerListing]] = {}
         self._last_browse: dict[str, float] = {}
+        self._listed_at: dict[str, float] = {}
+        self._browse_loaded = False
         self._run_lock = asyncio.Lock()
         self._grab_lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -71,6 +73,7 @@ class Discovery:
                 pass
 
     def trigger(self) -> None:
+        """Re-rank now. Browsing waits for its own interval (R-07)."""
         self._wake.set()
 
     async def _loop(self) -> None:
@@ -92,24 +95,39 @@ class Discovery:
 
     # --- browsing -----------------------------------------------------------------
 
-    async def run(self) -> None:
+    async def run(self, force: bool = False) -> None:
         if self._run_lock.locked():
             return
         async with self._run_lock:
             self.running = True
             try:
-                await self._run_once()
+                await self._run_once(force)
             finally:
                 self.running = False
 
-    async def _run_once(self) -> None:
+    async def _run_once(self, force: bool = False) -> None:
         wanted = [t for t in self.cfg.trackers if t]
+        if not self._browse_loaded:
+            self._last_browse.update(await db.browse_times())
+            self._browse_loaded = True
         # Forget trackers that were opted out, so their candidates disappear.
         for stale in set(self._listings) - set(wanted):
             self._listings.pop(stale, None)
             self.status.pop(stale, None)
+        # A tracker that is still opted in but disabled or removed keeps no
+        # listings: its Grab button could only fail (R-09).
+        for tracker_id in wanted:
+            if tracker_id not in self.service.router.plugins:
+                self._listings.pop(tracker_id, None)
 
-        await asyncio.gather(*(self._browse(tracker_id) for tracker_id in wanted))
+        # A settings save only re-ranks; a browse needs the interval to have
+        # passed, or the Refresh button (which calls run() with force).
+        interval = max(self.cfg.interval_minutes, 5) * 60
+        due = [
+            t for t in wanted
+            if force or time.time() - self._last_browse.get(t, 0) >= interval
+        ]
+        await asyncio.gather(*(self._browse(tracker_id) for tracker_id in due))
         await self._rerank()
         self.last_run = time.time()
 
@@ -129,12 +147,14 @@ class Discovery:
         if now - self._last_browse.get(tracker_id, 0) < MIN_BROWSE_GAP:
             return
         self._last_browse[tracker_id] = now
+        await db.stamp_browse(tracker_id, now)
         try:
-            listings = await plugin.browse()
+            listings = await plugin.browse(freeleech_only=self.cfg.freeleech_only)
         except TrackerError as exc:
             self.status[tracker_id] = {"ok": False, "detail": str(exc), "last_at": now}
             return
         self._listings[tracker_id] = listings
+        self._listed_at[tracker_id] = now
         self.status[tracker_id] = {
             "ok": True,
             "detail": f"{len(listings)} listed",
@@ -181,6 +201,11 @@ class Discovery:
         client = self.service.client
         if plugin is None or client is None:
             return {"ok": False, "message": "tracker or client unavailable"}
+        # Freeleech can end between a browse and a click. Refuse a listing
+        # older than twice the interval rather than pay full ratio (R-05).
+        age = time.time() - self._listed_at.get(tracker_id, 0)
+        if age > 2 * max(self.cfg.interval_minutes, 5) * 60:
+            return {"ok": False, "message": "these listings are out of date; refresh and try again"}
 
         async with self._grab_lock:
             result = await grab_one(client, plugin, scored, self.service.cfg)
@@ -218,15 +243,24 @@ class Discovery:
                 "max": int(disc.max_disk_gb * 1024**3),
                 "free": (self.service.disk or {}).get("free"),
                 "min_free": int(disc.min_free_gb * 1024**3),
+                "free_scope": (
+                    "free space on qBittorrent's default save path"
+                    + ("; your save path for grabs is not measured, so the disk budget is the hard limit"
+                       if disc.save_path else "")
+                ),
                 "max_grabs_per_day": disc.max_grabs_per_day,
             },
+            "listed_at": {t: int(at) for t, at in self._listed_at.items()},
             "grabs": await db.list_grabs(50),
         }
 
     def refresh_allowed_in(self) -> int:
-        """Seconds until every opted-in tracker may be browsed again (0 = now)."""
+        """Seconds until every opted-in tracker may be browsed again (0 = now).
+
+        The longest wait, so Refresh only enables once it will browse them all.
+        """
         now = time.time()
         waits = [
             MIN_BROWSE_GAP - (now - self._last_browse.get(t, 0)) for t in self.cfg.trackers if t
         ]
-        return max(int(min(waits, default=0)), 0)
+        return max(int(max(waits, default=0)), 0)

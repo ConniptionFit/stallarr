@@ -372,6 +372,10 @@ def build_router() -> APIRouter:
     async def get_logs(limit: int = 200, level: str | None = None) -> dict:
         return {"logs": recent_logs(limit=_clamp_limit(limit), level=level)}
 
+    @router.get("/unmatched-hosts", dependencies=guarded)
+    async def unmatched_hosts(request: Request) -> dict:
+        return {"hosts": _service(request).unmatched_hosts()}
+
     @router.get("/tracker-stats", dependencies=guarded)
     async def tracker_stats(request: Request) -> dict:
         return await _service(request).tracker_stats()
@@ -394,7 +398,7 @@ def build_router() -> APIRouter:
         wait = discovery.refresh_allowed_in()
         if wait:
             return {"ok": False, "detail": f"browsed recently; try again in {wait // 60 + 1} min"}
-        await discovery.run()
+        await discovery.run(force=True)
         return {"ok": True, "detail": f"{len(discovery.candidates)} candidate(s)"}
 
     @router.post("/discovery/grab", dependencies=guarded)
@@ -651,7 +655,7 @@ def build_router() -> APIRouter:
         cfg = _prowlarr_cfg(service.cfg, payload)
         try:
             indexers = await prowlarr_module.ProwlarrClient(cfg).indexers()
-            proposals = await prowlarr_module.plan(indexers)
+            proposals = await prowlarr_module.plan(indexers, reprobe=bool(payload.get("reprobe")))
         except prowlarr_module.ProwlarrError as exc:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
         # `public()` deliberately reports only which secrets exist, not their
@@ -671,6 +675,7 @@ def build_router() -> APIRouter:
                 cfg,
                 overwrite=bool(payload.get("overwrite")),
                 enable=payload.get("enable", True),
+                reprobe=bool(payload.get("reprobe")),
             )
         except prowlarr_module.ProwlarrError as exc:
             service.record_prowlarr_sync(error=str(exc))

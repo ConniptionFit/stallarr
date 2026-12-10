@@ -1,0 +1,11 @@
+data/
+.git/
+.venv/
+tests/
+*.md
+!README.md
+assets/
+__pycache__/
+*.pyc
+config.json*
+*.db*

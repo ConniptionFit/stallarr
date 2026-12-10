@@ -4,14 +4,16 @@ version = "0.1.0"
 description = "Watches your torrents for stalls, tracker errors and hit-and-run risk, then repairs them automatically."
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.34",
-    "httpx>=0.28",
-    "pydantic>=2.10",
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.34,<1.0",
+    "uvloop>=0.21",
+    "httptools>=0.6",
+    "httpx>=0.28,<1.0",
+    "pydantic>=2.10,<3.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.8"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "pytest-cov>=5", "ruff>=0.8"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -35,5 +37,13 @@ ignore = ["B008", "UP047"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.coverage.run]
+source = ["src/stallarr"]
+branch = true
+
+[tool.coverage.report]
+skip_empty = true

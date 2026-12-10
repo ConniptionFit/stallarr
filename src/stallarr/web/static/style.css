@@ -5,13 +5,16 @@
   --glass: rgba(255, 255, 255, 0.045);
   --glass-border: rgba(255, 255, 255, 0.09);
   --text: #e6ebf2;
-  --muted: #8b98ab;
+  --muted: #9aa7ba;
   --accent: #5b9dff;
   --ok: #3fb950;
   --info: #4b9fe2;
   --warn: #e0a800;
   --crit: #e24c4b;
   --radius: 14px;
+  --text-crit: #f08281;
+  --control-border: #667182;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -41,8 +44,6 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 5px; 
   background: var(--glass);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
 }
 
 /* --- login ------------------------------------------------------------- */
@@ -50,7 +51,7 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 5px; 
 .login-card { padding: 32px; width: min(360px, 100%); display: grid; gap: 12px; }
 .login-card h1 { margin: 0; font-size: 26px; letter-spacing: -.4px; }
 .login-card form { display: grid; gap: 12px; }
-.error { color: var(--crit); min-height: 18px; margin: 0; font-size: 12px; }
+.error { color: var(--text-crit); min-height: 18px; margin: 0; font-size: 12px; }
 
 /* The SSO control is an <a>, not a <button>: it is a plain navigation the
    browser must follow so the IdP can set its own session cookies. Borrow the
@@ -58,10 +59,10 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 5px; 
 .sso-button {
   display: block; text-align: center; text-decoration: none;
   padding: 9px 14px; border-radius: 10px; font: inherit; font-weight: 600;
-  background: linear-gradient(180deg, #4d8ef0, #3a72cc);
+  background: linear-gradient(180deg, #3a74d4, #2f66c0);
   border: 1px solid #4d8ef0; color: #fff;
 }
-.sso-button:hover { background: linear-gradient(180deg, #5e9bf5, #4480dd); }
+.sso-button:hover { background: linear-gradient(180deg, #4480dd, #3a72cc); }
 .or-divider { text-align: center; margin: 0; font-size: 12px; }
 
 /* --- chrome ------------------------------------------------------------ */
@@ -104,17 +105,17 @@ button {
 }
 button:hover { background: rgba(255,255,255,.1); }
 button:active { transform: translateY(1px); }
-button.primary { background: linear-gradient(180deg, #4d8ef0, #3a72cc); border-color: #4d8ef0; color: #fff; }
-button.primary:hover { background: linear-gradient(180deg, #5e9bf5, #4480dd); }
+button.primary { background: linear-gradient(180deg, #3a74d4, #2f66c0); border-color: #4d8ef0; color: #fff; }
+button.primary:hover { background: linear-gradient(180deg, #4480dd, #3a72cc); }
 button.ghost { background: transparent; }
 button.tiny { padding: 4px 9px; font-size: 12px; }
 button:disabled { opacity: .5; cursor: not-allowed; }
 
 input, select, textarea {
   font: inherit; color: var(--text); background: rgba(0,0,0,.28);
-  border: 1px solid var(--glass-border); border-radius: 9px; padding: 8px 11px; width: 100%;
+  border: 1px solid var(--control-border); border-radius: 9px; padding: 8px 11px; width: 100%;
 }
-input:focus, select:focus { outline: none; border-color: var(--accent); }
+input:focus, select:focus { border-color: var(--accent); }
 input.invalid, select.invalid { border-color: var(--crit); }
 input[type="checkbox"] { width: auto; accent-color: var(--accent); }
 label.inline { display: inline-flex; align-items: center; gap: 7px; }
@@ -127,14 +128,13 @@ label.inline { display: inline-flex; align-items: center; gap: 7px; }
   min-width: 0; overflow-wrap: anywhere;
   padding: 16px 18px; border-radius: var(--radius);
   background: var(--glass); border: 1px solid var(--glass-border);
-  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
 }
 .stat .value { font-size: 26px; font-weight: 650; letter-spacing: -.5px; }
 .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .6px; margin-top: 2px; }
 .stat .sub { color: var(--muted); font-size: 11px; margin-top: 6px; }
 .stat.ok .value { color: var(--ok); }
 .stat.warn .value { color: var(--warn); }
-.stat.crit .value { color: var(--crit); }
+.stat.crit .value { color: var(--text-crit); }
 .stat[title] .label::after { content: " ⓘ"; opacity: .55; text-transform: none; }
 .stat[title] { cursor: help; }
 
@@ -207,8 +207,8 @@ td.actions { white-space: nowrap; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
 .dot.ok { background: var(--ok); }
 .dot.info { background: var(--info); }
-.dot.warn { background: var(--warn); }
-.dot.crit { background: var(--crit); }
+.dot.warn { background: var(--warn); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.dot.crit { background: var(--crit); border-radius: 1px; transform: rotate(45deg) scale(.85); }
 
 .pill {
   display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px;
@@ -274,7 +274,7 @@ td .pill { max-width: 16rem; }
   overflow-wrap: anywhere;
 }
 .log-INFO { color: #9fb3c8; }
-.log-DEBUG { color: #6b7a8d; }
+.log-DEBUG { color: #8494a8; }
 .log-WARNING { color: #e8bf4d; }
 .log-ERROR, .log-CRITICAL { color: #f08281; }
 
@@ -371,3 +371,22 @@ td.name a:hover { border-bottom-color: currentColor; }
 }
 
 button.small { padding: 2px 8px; font-size: 0.8rem; margin-left: 8px; }
+
+/* Keyboard focus is always visible (X-09, T-04). */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible, select:focus-visible { outline-offset: 0; }
+
+/* In-page confirmation dialog (X-07). */
+.modal-overlay {
+  position: fixed; inset: 0; z-index: 1000; display: flex;
+  align-items: center; justify-content: center; padding: 16px;
+  background: rgba(0, 0, 0, 0.6);
+}
+.modal { max-width: 460px; width: 100%; padding: 20px; border-radius: 14px; background: #121826; }
+.modal-msg { white-space: pre-line; margin: 0 0 16px; line-height: 1.5; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Motion only for people who have not asked for less of it (T-10). */
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

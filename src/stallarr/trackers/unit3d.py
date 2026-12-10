@@ -297,10 +297,14 @@ class Unit3dPlugin(TrackerPlugin):
         "alive": 1,
     }
 
-    async def browse(self) -> list[TrackerListing]:
+    async def browse(self, freeleech_only: bool = False) -> list[TrackerListing]:
         if not self.cfg.api_key:
             return []
         params = dict(self.browse_defaults)
+        if freeleech_only:
+            # Filter on the server: otherwise the 100 most-leeched torrents at
+            # any price are fetched and the free ones may be none (R-06).
+            params["free[]"] = 100
         extra = self.option("browse_params", {})
         if isinstance(extra, dict):
             params.update(extra)

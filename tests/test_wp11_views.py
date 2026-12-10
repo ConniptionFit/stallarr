@@ -40,3 +40,15 @@ async def test_a_fresh_list_is_reused_and_a_stale_one_refreshed():
     svc._view_at -= 120
     await svc.torrent_view()
     assert svc.client.calls == 2
+
+
+def test_unmatched_hosts_counts_torrents_no_tracker_claims():
+    from stallarr.models import TrackerEntry
+    from stallarr.trackers import TrackerRouter
+
+    svc = _service()
+    svc.router = TrackerRouter({})
+    t = make_torrent()
+    t.trackers = [TrackerEntry(url="https://announce.example.org/abc/announce", status=2)]
+    svc._view_torrents = [t, t]
+    assert svc.unmatched_hosts() == [{"host": "announce.example.org", "torrents": 2}]

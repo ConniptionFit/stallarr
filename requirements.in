@@ -1,0 +1,8 @@
+# Direct dependencies. The image installs requirements.lock (hashed, exact);
+# regenerate with: pip-compile --generate-hashes --strip-extras -o requirements.lock requirements.in
+fastapi>=0.115,<1.0
+uvicorn>=0.34,<1.0
+uvloop>=0.21
+httptools>=0.6
+httpx>=0.28,<1.0
+pydantic>=2.10,<3.0

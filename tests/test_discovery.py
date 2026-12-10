@@ -395,7 +395,7 @@ class BrowsePlugin(GrabPlugin):
         self.rows = rows
         self.browses = 0
 
-    async def browse(self):
+    async def browse(self, freeleech_only=False):
         self.browses += 1
         return self.rows
 
@@ -503,3 +503,9 @@ async def test_protection_is_set_at_add_time_on_every_version(monkeypatch, versi
     assert fake.called("/torrents/setShareLimits") == []  # nothing left for 5.3 to reject
     [held] = fake.torrents.values()
     assert held["ratio_limit"] == held["seeding_time_limit"] == -1
+
+
+@pytest.fixture(autouse=True)
+async def _clean_browse_log():
+    await db.init()
+    await asyncio.to_thread(db._exec, "DELETE FROM browse_log", ())

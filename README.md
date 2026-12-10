@@ -105,8 +105,9 @@ everything it has. So four things must agree before anything is deleted:
   never delete anything.
 - **The tracker isn't obviously broken.** If more than **Abort if this fraction
   of a tracker is unregistered** (default 0.5) of a site's torrents come back
-  missing, nothing on that site is touched. A broken lookup shows up near 100%;
-  a site that just prunes hard sits around 5–30% and is telling the truth, which
+  missing, nothing on that site is touched. A broken *announce* shows up near 100% (a broken
+  lookup does not, because only sick torrents are looked up; the control lookup
+  catches that one); a site that just prunes hard sits around 5–30% and is telling the truth, which
   is why this is set loose rather than tight.
 - **A per-scan cap** (default 5), so anything that gets past the first two costs
   a handful of torrents rather than a library.
@@ -233,8 +234,9 @@ Open <http://localhost:8383>, then:
 3. Turn on **dry run** for the first day. Watch the History tab, confirm you
    agree with what it *would* have done, then turn it off.
 
-There's no password by default. Set one under Settings → Web if it's exposed
-beyond your LAN.
+There's no password by default, and the dashboard says so in a banner until you
+set one under Settings → Web (or sign-in through OIDC). Do that before exposing
+the port beyond your LAN.
 
 ## The dashboard
 
@@ -287,6 +289,12 @@ Two things Prowlarr can't give you, because it searches rather than seeds:
   `refresh announce` repair step is unavailable for that tracker; everything
   else works.
 
+A new tracker found by an automatic sync stays disabled unless you turn on
+*Enable new trackers* (Prowlarr settings). Trackers that disappear from Prowlarr
+are reported in the sync result, never deleted. Each site's UNIT3D probe result
+is remembered for 7 days; the preview and import calls accept `reprobe: true` to
+ask again. Where Prowlarr masks a site's API key the sync result says so.
+
 Tick *sync automatically* to re-import on a schedule (**Sync every**, default
 60 minutes, never less than 15) as well as at startup and on every save. New
 trackers in Prowlarr then appear here on their own, and a key rotated there
@@ -311,7 +319,43 @@ site, plus your RSS key / passkey.
 Set both. Capabilities shown on the Trackers tab update to reflect what each
 plugin can actually do with the credentials you gave it.
 
+## Supported versions
+
+| Component | Tested against | Notes |
+|---|---|---|
+| qBittorrent | 4.6.7, 5.1.4, 5.2.3, 5.3.1 | A fake server per release enforces each one's API contract in the tests. 5.1 and later list trackers in one request. |
+| UNIT3D | stock 6.5 to 9.2 | Lookups go through the site's own torrent id (a 404 for it means gone). |
+| IPTorrents | page markers, not an API | Pages are judged by a positive marker; an unrecognised page is an error, never "gone". |
+| Python | 3.12 and later | The image uses 3.12. |
+
+## Backup, restore and upgrade
+
+State is two things: `config.json` (every credential) and `stallarr.db`
+(history, the seeding ledger, the deletion soak clock, grabs). Copying a SQLite
+file while it is in use can give a torn copy, so use the built-in command:
+
+```bash
+docker compose exec stallarr python -m stallarr backup /config/backups
+```
+
+It writes a dated folder with `config.json` and a consistent `stallarr.db`.
+
+- **Restore:** `docker compose stop stallarr`, copy both files back (the
+  database to the `/data` volume, the config to `/config`), then start it.
+- **Upgrade:** take a backup, `docker compose up -d --build`, and watch
+  `/health` (`ok`, `degraded` when qBittorrent is unreachable, `starting`
+  during the first scan; `503` only when the scan task died or no scan has
+  finished in three intervals).
+- **Roll back:** tag the running image first (`docker tag stallarr:latest
+  stallarr:rollback`), and restore the backup too: a newer version adds database
+  columns and may rewrite the config, so old code needs the old files.
+- **Time zone:** set `TZ` in compose; the image ships tzdata. Log lines carry no
+  zone, so they follow `TZ`.
+
 ## Seeding obligations
+
+Only IPTorrents publishes such a list today. Other sites (UNIT3D has no
+equivalent endpoint) get no obligation tracking, digest or "averted" count.
 
 Trackers that publish a "you still owe seeding on these" page are read once per
 scan, and the rows matched against your client by release name. A match raises
