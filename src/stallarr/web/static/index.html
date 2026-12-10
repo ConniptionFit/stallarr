@@ -296,9 +296,34 @@
     <section class="panel" id="tab-trackers">
       <div class="glass card">
         <div class="card-head">
-          <h2>Import from Prowlarr</h2>
-          <span class="muted">Adds every torrent tracker in Prowlarr and pulls its API key.</span>
+          <h2>Your sites</h2>
+          <span class="muted">One card per enabled site: is it answering, and do you owe it anything?</span>
         </div>
+        <div id="tracker-stats" class="muted">Loading…</div>
+      </div>
+
+      <div class="glass card" id="site-settings">
+        <div class="card-head">
+          <h2>Site settings</h2>
+          <select id="tracker-picker" aria-label="Site to edit"></select>
+        </div>
+        <div id="plugin-detail"></div>
+        <div class="card-foot">
+          <button id="save-trackers" class="primary">Save site settings</button>
+          <span class="muted" id="trackers-saved"></span>
+        </div>
+      </div>
+
+      <div class="glass card" id="unmatched-card" hidden>
+        <div class="card-head">
+          <h2>Announce hosts no tracker claims</h2>
+          <span class="muted">Torrents on these hosts are not monitored. Add the host to a tracker's extra hosts above.</span>
+        </div>
+        <div id="unmatched-hosts"></div>
+      </div>
+
+      <details class="glass card home-more" id="prowlarr-card">
+        <summary><h2>Add sites from Prowlarr</h2> <span class="muted">imports every torrent tracker in Prowlarr with its API key</span></summary>
         <div class="settings-grid">
           <div class="field"><label>Prowlarr URL</label>
             <input id="prowlarr-url" placeholder="http://prowlarr:9696"></div>
@@ -329,35 +354,8 @@
           <span class="muted" id="prowlarr-status"></span>
           <span class="muted" id="prowlarr-last"></span>
         </div>
-      </div>
+      </details>
 
-      <div class="glass card">
-        <div class="card-head">
-          <h2>Tracker settings</h2>
-          <select id="tracker-picker"></select>
-        </div>
-        <div id="plugin-detail"></div>
-        <div class="card-foot">
-          <button id="save-trackers" class="primary">Save trackers</button>
-          <span class="muted" id="trackers-saved"></span>
-        </div>
-      </div>
-
-      <div class="glass card" id="unmatched-card" hidden>
-        <div class="card-head">
-          <h2>Announce hosts no tracker claims</h2>
-          <span class="muted">Torrents on these hosts are not monitored. Add the host to a tracker's extra hosts above.</span>
-        </div>
-        <div id="unmatched-hosts"></div>
-      </div>
-
-      <div class="glass card">
-        <div class="card-head">
-          <h2>Account stats</h2>
-          <span class="muted">What each site reports for your account, checked against what your client is actually seeding.</span>
-        </div>
-        <div id="tracker-stats" class="muted">Loading…</div>
-      </div>
     </section>
 
     <!-- Seeding -->
