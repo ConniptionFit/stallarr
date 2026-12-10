@@ -250,6 +250,7 @@ async def test_an_account_alert_is_sent_once_per_tracker(monkeypatch):
 
     async def fake_send(title, fields, severity):
         sent.append(fields["Torrent"])
+        return True
 
     monkeypatch.setattr(notifier, "_send", fake_send)
     for n in range(3):

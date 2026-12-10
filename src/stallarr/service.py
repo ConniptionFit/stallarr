@@ -8,6 +8,7 @@ config without a restart, so saving settings in the UI takes effect immediately.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import asdict, dataclass, field
@@ -117,6 +118,8 @@ class StallarrService:
         #: from data already fetched, so it costs no extra client or tracker call.
         self.library: dict[str, Any] = library_stats([])
         self.scanning = False
+        #: The task sending the last scan's alerts; see `_queue_alerts`.
+        self._alert_task: asyncio.Task | None = None
         #: When the tracker pills were last probed; they were frozen until a save (E-26).
         self._tracker_status_at = 0.0
         #: The last scan's seeding requirements, for actions taken between scans.
@@ -168,6 +171,12 @@ class StallarrService:
                 await task
             except asyncio.CancelledError:
                 pass
+        if self._alert_task is not None:
+            # Let the last scan's alerts out, but not forever.
+            try:
+                await asyncio.wait_for(asyncio.shield(self._alert_task), timeout=20)
+            except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                self._alert_task.cancel()
         await self._teardown()
         await self.notifier.close()
 
@@ -199,6 +208,20 @@ class StallarrService:
             log.error("torrent client unavailable: %s", exc)
 
         await self.refresh_tracker_status()
+
+    def _queue_alerts(self, alerts: list[tuple[Diagnosis, ActionResult | None]]) -> None:
+        """Send a scan's alerts without holding the scan, in order, one task at a time."""
+        if not alerts:
+            return
+        previous = self._alert_task
+
+        async def run() -> None:
+            if previous is not None and not previous.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await previous
+            await self._notify(self.notifier.alerts, alerts)
+
+        self._alert_task = asyncio.create_task(run(), name="stallarr-alerts")
 
     async def _notify(self, send, *args) -> None:
         """Call a notifier method without letting it end the scan.
@@ -600,9 +623,13 @@ class StallarrService:
         diagnoses.sort(key=lambda d: d.severity, reverse=True)
         # With no network connection (a dropped VPN or port forward) most of the
         # library looks stalled at once, and every step would be wasted on it.
+        alerts: list[tuple[Diagnosis, ActionResult | None]] = []
         for diagnosis in [] if offline else diagnoses:
             result = await self._handle(diagnosis, summary)
-            await self._notify(self.notifier.alert, diagnosis, result)
+            alerts.append((diagnosis, result))
+        # Sent after the repairs, from their own task: a slow webhook with a
+        # 15 second timeout used to stretch the scan, once per alert (PF-08).
+        self._queue_alerts(alerts)
 
         summary.finished_at = time.time()
         self.last_scan = summary

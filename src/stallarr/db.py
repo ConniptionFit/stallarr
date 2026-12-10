@@ -947,6 +947,27 @@ def _should_notify_sync(key: str, window_seconds: int) -> bool:
     return True
 
 
+def _notified_recently_sync(key: str, window_seconds: int) -> bool:
+    with _connect() as conn:
+        row = conn.execute("SELECT last_at FROM notified WHERE key = ?", (key,)).fetchone()
+    return bool(row) and int(time.time()) - row["last_at"] < window_seconds
+
+
+async def notified_recently(key: str, window_seconds: int) -> bool:
+    """Read-only dedupe check. Pair with `stamp_notified` once a send succeeded:
+    stamping before sending turned one failed delivery into a silenced alert."""
+    return await asyncio.to_thread(_notified_recently_sync, key, window_seconds)
+
+
+async def stamp_notified(key: str) -> None:
+    await asyncio.to_thread(
+        _exec,
+        "INSERT INTO notified (key, last_at) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET last_at = excluded.last_at",
+        (key, int(time.time())),
+    )
+
+
 async def should_notify(key: str, window_seconds: int) -> bool:
     """Atomically check-and-stamp; returns True if the caller should send."""
     return await asyncio.to_thread(_should_notify_sync, key, window_seconds)

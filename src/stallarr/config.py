@@ -21,8 +21,9 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .models import DEFAULT_LADDER
 
@@ -345,6 +346,30 @@ MIN_PROWLARR_SYNC_MINUTES = 15
 
 
 class NotifyConfig(BaseModel):
+    @model_validator(mode="after")
+    def _split_ntfy_topic(self) -> NotifyConfig:
+        """A full topic URL pasted into the server field becomes server + topic.
+
+        Otherwise the JSON publish goes to the topic path itself and ntfy
+        answers with an error page. A path is only treated as a topic when no
+        topic is set, or when it ends in the topic already given; a self-hosted
+        server under a sub-path with a topic of its own is left alone.
+        """
+        parts = urlsplit(self.ntfy_url.strip())
+        path = parts.path.rstrip("/")
+        if not path:
+            return self
+        head, _, last = path.rpartition("/")
+        if not self.ntfy_topic and last:
+            self.ntfy_topic = last
+            path = head
+        elif last == self.ntfy_topic:
+            path = head
+        else:
+            return self
+        self.ntfy_url = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        return self
+
     discord_webhook_url: str = ""
     discord_enabled: bool = False
     telegram_bot_token: str = ""

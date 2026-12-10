@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import html
 import logging
 from urllib.parse import urlsplit
 
@@ -89,7 +91,7 @@ class Notifier:
             # The account is refused for every torrent on the site alike; one
             # alert per tracker, not one per torrent it holds.
             key = f"{diagnosis.tracker_id or 'unknown'}:{finding.ailment}"
-        if not deleted and not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
+        if not deleted and await db.notified_recently(key, self.cfg.dedupe_hours * 3600):
             return
 
         title = f"{_icon(diagnosis.severity)} {_label(finding.ailment)}"
@@ -103,9 +105,68 @@ class Notifier:
             prefix = "Would run" if result.dry_run else "Action"
             fields[prefix] = f"{outcome} `{result.kind}` — {result.message}"
         else:
-            fields["Action"] = "none available — recovery is exhausted or disabled"
+            fields["Action"] = _NO_STEP
 
-        await self._send(title, fields, diagnosis.severity)
+        # Stamped only once a channel took it. Stamping first meant one failed
+        # delivery silenced the alert for the whole dedupe window (N-01).
+        if await self._send(title, fields, diagnosis.severity) and not deleted:
+            await db.stamp_notified(key)
+
+    async def alerts(self, items: list[tuple[Diagnosis, ActionResult | None]]) -> None:
+        """Alert for one scan's worth of findings, grouped when there are many.
+
+        A passkey reset on a tracker with hundreds of torrents is hundreds of
+        identical CRITICAL alerts; past `GROUP_THRESHOLD` of one tracker and
+        ailment they become one message listing a few and counting the rest.
+        """
+        if not self.enabled:
+            return
+        groups: dict[tuple[str, str], list[tuple[Diagnosis, ActionResult | None]]] = {}
+        for item in items:
+            finding = item[0].primary
+            if finding is None or int(item[0].severity) < self.cfg.min_severity:
+                continue
+            groups.setdefault((item[0].tracker_id or "unknown", str(finding.ailment)), []).append(
+                item
+            )
+
+        for (tracker, ailment), group in groups.items():
+            deleting = any(
+                r is not None and r.kind is ActionKind.DELETE and not r.dry_run for _, r in group
+            )
+            if len(group) <= GROUP_THRESHOLD or deleting:
+                for diagnosis, result in group:
+                    await self.alert(diagnosis, result)
+                continue
+            await self._group_alert(tracker, ailment, group)
+
+    async def _group_alert(
+        self,
+        tracker: str,
+        ailment: str,
+        group: list[tuple[Diagnosis, ActionResult | None]],
+    ) -> None:
+        # Deduped on which torrents are affected, like the seeding digest, so a
+        # growing list re-alerts and a steady one does not.
+        identity = sorted(d.torrent.infohash for d, _ in group)
+        key = f"group:{tracker}:{ailment}:" + hashlib.sha256("\n".join(identity).encode()).hexdigest()
+        if await db.notified_recently(key, self.cfg.dedupe_hours * 3600):
+            return
+        first = group[0][0]
+        finding = first.primary
+        assert finding is not None
+        names = "\n".join(f"• {truncate(d.torrent.name, 80)}" for d, _ in group[:8])
+        if len(group) > 8:
+            names += f"\n…and {len(group) - 8} more"
+        fields = {
+            "Tracker": tracker,
+            "Torrents": f"{len(group)} affected",
+            "Detail": finding.detail,
+            "Examples": names,
+        }
+        title = f"{_icon(first.severity)} {_label(ailment)} on {len(group)} torrents"
+        if await self._send(title, fields, first.severity):
+            await db.stamp_notified(key)
 
     async def seeding_digest(self, rows: list[dict[str, str]]) -> None:
         """One alert covering every torrent every tracker still wants seeded.
@@ -125,7 +186,7 @@ class Notifier:
 
         identity = sorted(f"{r['tracker']}|{r['name']}" for r in rows)
         key = "seeding:" + hashlib.sha256("\n".join(identity).encode()).hexdigest()
-        if not await db.should_notify(key, self.cfg.dedupe_hours * 3600):
+        if await db.notified_recently(key, self.cfg.dedupe_hours * 3600):
             return
 
         by_tracker = _group_by_tracker(rows)
@@ -133,7 +194,8 @@ class Notifier:
             f"🔴 Seeding required — {len(rows)} torrent(s) "
             f"on {len(by_tracker)} tracker(s)"
         )
-        await self._send(title, _digest_fields(by_tracker), Severity.CRITICAL)
+        if await self._send(title, _digest_fields(by_tracker), Severity.CRITICAL):
+            await db.stamp_notified(key)
 
     async def client_offline(self) -> None:
         """One alert when the client loses its network connection.
@@ -143,13 +205,16 @@ class Notifier:
         """
         if not self.enabled or int(Severity.CRITICAL) < self.cfg.min_severity:
             return
-        if not await db.should_notify("client:disconnected", self.cfg.dedupe_hours * 3600):
+        key = "client:disconnected"
+        if await db.notified_recently(key, self.cfg.dedupe_hours * 3600):
             return
-        await self._send(
+        sent = await self._send(
             "🔴 qBittorrent has no network connection",
             {"Action": "Repairs are paused until it reconnects. Check the VPN or port forward."},
             Severity.CRITICAL,
         )
+        if sent:
+            await db.stamp_notified(key)
 
     async def client_online(self) -> None:
         """Resolves `client_offline`, so it ignores `min_severity` like seeding_cleared."""
@@ -176,52 +241,97 @@ class Notifier:
             Severity.OK,
         )
 
-    async def _send(self, title: str, fields: dict[str, str], severity: Severity) -> None:
+    async def _send(self, title: str, fields: dict[str, str], severity: Severity) -> bool:
+        """Deliver to every channel; True when at least one took it."""
+        results = await self._deliver(title, fields, severity)
+        return any(error is None for error in results.values())
+
+    async def _deliver(
+        self, title: str, fields: dict[str, str], severity: Severity
+    ) -> dict[str, str | None]:
+        """channel -> None on success, else why it failed."""
+        results: dict[str, str | None] = {}
         for channel in self._channels():
             if channel == "discord":
-                await self._discord(title, fields, _COLOURS.get(severity, 0x888888))
+                results[channel] = await self._discord(title, fields, _COLOURS.get(severity, 0x888888))
             elif channel == "telegram":
-                await self._telegram(title, fields)
+                results[channel] = await self._telegram(title, fields)
             elif channel == "ntfy":
-                await self._ntfy(title, fields, severity)
+                results[channel] = await self._ntfy(title, fields, severity)
+        return results
 
-    async def _discord(self, title: str, fields: dict[str, str], colour: int) -> None:
-        embed = {
-            "title": title,
-            "color": colour,
-            "fields": [
-                {"name": name, "value": truncate(value, 1000) or "—", "inline": False}
-                for name, value in fields.items()
-            ],
-            "footer": {"text": "stallarr"},
-        }
-        if self.base_url:
-            embed["url"] = self.base_url
-        try:
-            resp = await self._client.post(self.cfg.discord_webhook_url, json={"embeds": [embed]})
+    async def _post(self, name: str, url: str, **kwargs) -> str | None:
+        """POST once, retrying once on HTTP 429 after the server's own delay.
+
+        Returns None on success, otherwise a short reason. Never raises:
+        InvalidURL and header-encoding errors are not `httpx.HTTPError`, and one
+        escaping here used to end the scan.
+        """
+        for attempt in (0, 1):
+            try:
+                resp = await self._client.post(url, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                reason = redact_secrets(str(exc)) or type(exc).__name__
+                log.warning("%s failed: %s", name, reason)
+                return reason
+            if resp.status_code == 429 and attempt == 0:
+                await asyncio.sleep(min(_retry_after(resp), _MAX_RETRY_WAIT))
+                continue
             if resp.status_code >= 400:
-                log.warning("discord webhook returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
-            log.warning("discord webhook failed: %s", redact_secrets(str(exc)))
+                reason = f"HTTP {resp.status_code}: {redact_secrets(resp.text[:200])}"
+                log.warning("%s returned %s", name, reason)
+                return reason
+            return None
+        return "rate limited"
 
-    async def _telegram(self, title: str, fields: dict[str, str]) -> None:
-        lines = [f"*{_escape(title)}*"]
-        lines += [f"*{_escape(name)}:* {_escape(value)}" for name, value in fields.items()]
+    async def _discord(self, title: str, fields: dict[str, str], colour: int) -> str | None:
+        """One embed per batch of fields that fits Discord's limits.
+
+        Discord (docs.discord.com, Message resource, embed limits): title 256,
+        field name 256, field value 1024, footer 2048, 25 fields, and 6000
+        characters across the whole embed. A message over any of them is
+        rejected outright, so a long digest is split rather than sent whole.
+        """
+        batches = _discord_batches(title, fields)
+        failure: str | None = None
+        for index, batch in enumerate(batches, 1):
+            embed = {
+                "title": truncate(
+                    title if len(batches) == 1 else f"{title} ({index}/{len(batches)})", 256
+                ),
+                "color": colour,
+                "fields": [{"name": n, "value": v, "inline": False} for n, v in batch],
+                "footer": {"text": "stallarr"},
+            }
+            if self.base_url:
+                embed["url"] = self.base_url
+            error = await self._post("discord webhook", self.cfg.discord_webhook_url, json={"embeds": [embed]})
+            failure = failure or error
+        return failure
+
+    async def _telegram(self, title: str, fields: dict[str, str]) -> str | None:
+        """HTML parse mode: only &, < and > need escaping, unlike legacy Markdown
+        where an underscore in a release name breaks the whole message. Text is
+        capped at 4096 characters by the Bot API, so long messages are split."""
+        lines = [f"<b>{html.escape(title, quote=False)}</b>"]
+        lines += [
+            f"<b>{html.escape(name, quote=False)}:</b> {html.escape(value, quote=False)}"
+            for name, value in fields.items()
+        ]
         url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
-        payload = {
-            "chat_id": self.cfg.telegram_chat_id,
-            "text": "\n".join(lines),
-            "parse_mode": "Markdown",
-            "disable_web_page_preview": True,
-        }
-        try:
-            resp = await self._client.post(url, json=payload)
-            if resp.status_code >= 400:
-                log.warning("telegram send returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
-            log.warning("telegram send failed: %s", redact_secrets(str(exc)))
+        failure: str | None = None
+        for chunk in _chunk_lines(lines, _TELEGRAM_MAX):
+            payload = {
+                "chat_id": self.cfg.telegram_chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            error = await self._post("telegram send", url, json=payload)
+            failure = failure or error
+        return failure
 
-    async def _ntfy(self, title: str, fields: dict[str, str], severity: Severity) -> None:
+    async def _ntfy(self, title: str, fields: dict[str, str], severity: Severity) -> str | None:
         """Publish via ntfy's JSON endpoint rather than its header protocol.
 
         The header form (`X-Title: …`) cannot carry the emoji and release names
@@ -240,13 +350,11 @@ class Notifier:
             # Tapping the notification opens the dashboard.
             body["click"] = self.base_url
 
-        endpoint = _ntfy_endpoint(self.cfg.ntfy_url)
         try:
-            resp = await self._client.post(endpoint, json=body, headers=self._ntfy_auth())
-            if resp.status_code >= 400:
-                log.warning("ntfy publish returned HTTP %s: %s", resp.status_code, resp.text[:200])
-        except Exception as exc:  # noqa: BLE001 - InvalidURL and header-encoding errors are not HTTPError
-            log.warning("ntfy publish failed: %s", redact_secrets(str(exc)))
+            headers = self._ntfy_auth()
+        except Exception as exc:  # noqa: BLE001
+            return redact_secrets(str(exc))
+        return await self._post("ntfy publish", _ntfy_endpoint(self.cfg.ntfy_url), json=body, headers=headers)
 
     def _ntfy_auth(self) -> dict[str, str]:
         """Bearer token, else basic auth. A token wins when both are set."""
@@ -258,14 +366,88 @@ class Notifier:
         return {}
 
     async def test(self) -> dict[str, str]:
-        """Fire a test message to every enabled channel; used by the WebUI."""
+        """Fire a test message to every enabled channel; used by the WebUI.
+
+        Reports what each channel actually answered, not that a send was
+        attempted.
+        """
         fields = {"Status": "If you can read this, notifications are wired up correctly."}
         channels = self._channels()
         if not channels:
             return {"error": "no notification channel is enabled and fully configured"}
 
-        await self._send("🔔 stallarr test", fields, Severity.OK)
-        return dict.fromkeys(channels, "sent")
+        results = await self._deliver("🔔 stallarr test", fields, Severity.OK)
+        return {name: "sent" if error is None else f"failed: {error}" for name, error in results.items()}
+
+
+#: One tracker and ailment with more torrents than this is one grouped alert.
+GROUP_THRESHOLD = 5
+
+#: Longest wait honoured for an HTTP 429 retry; the alert is not worth a scan's time.
+_MAX_RETRY_WAIT = 30.0
+
+#: Telegram Bot API sendMessage text limit (characters).
+_TELEGRAM_MAX = 4096
+
+#: Said when no step ran. A cooldown is the common case, and "exhausted" alone
+#: made people think nothing was happening.
+_NO_STEP = "no step due now: waiting for the next attempt, or recovery is exhausted or disabled"
+
+#: Discord's whole-embed ceiling is 6000 characters; this leaves room for the
+#: footer, the title suffix and counting differences.
+_DISCORD_BUDGET = 5500
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """Seconds the server asked us to wait: the header, else the JSON body
+    (Discord `retry_after`, Telegram `parameters.retry_after`)."""
+    try:
+        return float(resp.headers["retry-after"])
+    except (KeyError, ValueError):
+        pass
+    try:
+        body = resp.json()
+        value = body.get("retry_after") or (body.get("parameters") or {}).get("retry_after")
+        return float(value) if value else 1.0
+    except (ValueError, AttributeError, TypeError):
+        return 1.0
+
+
+def _discord_batches(title: str, fields: dict[str, str]) -> list[list[tuple[str, str]]]:
+    """Split fields into embeds that each stay inside every Discord limit."""
+    batches: list[list[tuple[str, str]]] = [[]]
+    used = len(title) + 40
+    for name, value in fields.items():
+        name, value = truncate(name, 256) or "—", truncate(value, 1024) or "—"
+        cost = len(name) + len(value)
+        if batches[-1] and (len(batches[-1]) >= 25 or used + cost > _DISCORD_BUDGET):
+            batches.append([])
+            used = len(title) + 40
+        batches[-1].append((name, value))
+        used += cost
+    return batches
+
+
+def _chunk_lines(lines: list[str], limit: int) -> list[str]:
+    """Join lines into messages no longer than `limit`, breaking between lines
+    (and inside a single line only when that line alone is too long)."""
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if current and len(current) + 1 + len(line) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks or [""]
 
 
 #: Discord caps an embed field at 1024 characters and an embed at 25 fields.
@@ -329,12 +511,6 @@ def _icon(severity: Severity) -> str:
 
 def _label(ailment: str) -> str:
     return str(ailment).replace("_", " ").title()
-
-
-def _escape(text: str) -> str:
-    for char in ("_", "*", "[", "]", "`"):
-        text = text.replace(char, "\\" + char)
-    return text
 
 
 __all__ = ["Notifier"]
