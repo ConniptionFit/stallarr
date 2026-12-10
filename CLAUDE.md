@@ -397,7 +397,10 @@ so writing `seedpool.py` later silently upgrades an imported entry. Most private
 sites run stock UNIT3D, which is why the Prowlarr import can bring in trackers
 nobody has written code for.
 
-**Prowlarr supplies API keys and nothing else.** Cookies come back masked
+**Prowlarr supplies API keys, and only where it returns them.** Cardigann (YAML)
+definitions hand back the key in clear; native indexers mark it private and it
+comes back masked, so the sync result says "Prowlarr masked the API key" for
+those. Cookies come back masked
 (`********`) and announce passkeys are not stored there at all — Prowlarr
 searches, it does not seed. `integrations/prowlarr.py::_usable` drops masked
 values; never let one reach config, where it would look configured and fail

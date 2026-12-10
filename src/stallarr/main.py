@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -90,15 +91,35 @@ def create_app() -> FastAPI:
         return Response(body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/health", include_in_schema=False)
-    async def health() -> dict:
+    async def health(response: Response) -> dict:
+        """starting, ok or degraded (K-09).
+
+        503 only for what a restart fixes: the scan task has died, or no scan
+        has finished in three intervals. qBittorrent being down is `degraded`
+        and still 200: restarting stallarr does not bring it back.
+        """
         service: StallarrService = app.state.service
+        finished = service.last_scan.finished_at
+        age = round(time.time() - finished) if finished else None
+        connected = bool(service.client_status.get("connected"))
+        task = getattr(service, "_task", None)
+        interval = max(service.cfg.scan_interval_minutes, 1) * 60
+        dead = bool(service.ready and task is not None and task.done())
+        stale = bool(service.ready and age is not None and age > 3 * interval)
+        if not service.ready or not finished:
+            state = "starting"
+        elif dead or stale:
+            state = "unhealthy"
+            response.status_code = 503
+        elif not connected:
+            state = "degraded"
+        else:
+            state = "ok"
         return {
-            # 200 either way: the point is that the server answers while the
-            # network work is still running. "starting" lasts until the first
-            # scan has finished.
-            "status": "ok" if service.ready and service.last_scan.finished_at else "starting",
-            "client_connected": bool(service.client_status.get("connected")),
-            "last_scan_at": service.last_scan.finished_at,
+            "status": state,
+            "client_connected": connected,
+            "last_scan_at": finished,
+            "last_scan_age_seconds": age,
         }
 
     return app
