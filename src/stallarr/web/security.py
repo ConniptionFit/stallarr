@@ -150,6 +150,11 @@ def install(app) -> None:
 
         response: Response = await call_next(request)
 
+        if path == "/" or path.startswith("/static"):
+            # The files carry no version in their names. Revalidating each time
+            # (cheap, they have ETags) keeps a browser from running the old
+            # script against the new API after an update.
+            response.headers.setdefault("Cache-Control", "no-cache")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault(

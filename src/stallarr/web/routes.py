@@ -21,6 +21,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
 
 from .. import config as config_module
 from .. import db, passwords
@@ -46,6 +47,14 @@ def _service(request: Request) -> StallarrService:
     service = getattr(request.app.state, "service", None)
     if service is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "service is still starting")
+    # Sign-in needs only the config, so it works while the client and trackers
+    # are still being connected.
+    if not getattr(service, "ready", True) and not request.url.path.startswith("/api/auth"):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "stallarr is still connecting to qBittorrent and your trackers; try again shortly",
+            headers={"Retry-After": "5"},
+        )
     return service
 
 
@@ -314,18 +323,37 @@ def build_router() -> APIRouter:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
         ignored = await db.ignored_hashes()
+        # What the last scan decided, tracker lookups and seeding requirements
+        # included, so this tab agrees with the Dashboard. Only a torrent added
+        # since then is diagnosed locally here.
+        by_hash = {d.torrent.infohash: d for d in service.last_diagnoses}
         rows = []
         for torrent in torrents:
             skip_reason = should_skip(torrent, service.cfg.rules, ignored)
-            plugin = service.router.for_hosts(torrent.tracker_hosts)
-            diagnosis = diagnose_local(torrent, service.cfg.rules, plugin)
+            if torrent.infohash in by_hash:
+                diagnosis = by_hash[torrent.infohash]
+                diagnosis.torrent = torrent
+            elif torrent.infohash in service.last_scanned:
+                from ..models import Diagnosis
+
+                healthy_plugin = service.router.for_hosts(torrent.tracker_hosts)
+                diagnosis = Diagnosis(
+                    torrent=torrent, tracker_id=healthy_plugin.id if healthy_plugin else None
+                )
+            else:
+                plugin = service.router.for_hosts(torrent.tracker_hosts)
+                diagnosis = diagnose_local(torrent, service.cfg.rules, plugin)
             if only_issues and diagnosis.healthy:
                 continue
             row = _diagnosis_json(diagnosis)
             row["skipped"] = skip_reason
             row["healthy"] = diagnosis.healthy
             rows.append(row)
-        return {"torrents": rows, "count": len(rows)}
+        return {
+            "torrents": rows,
+            "count": len(rows),
+            "as_of": service.last_scan.finished_at,
+        }
 
     @router.get("/history", dependencies=guarded)
     async def get_history(
@@ -458,12 +486,19 @@ def build_router() -> APIRouter:
     @router.get("/config", dependencies=guarded)
     async def get_config(request: Request) -> dict:
         cfg = _service(request).cfg
-        return _redact_config(cfg)
+        return {**_redact_config(cfg), "revision": config_module.revision()}
 
     @router.put("/config", dependencies=guarded)
     async def put_config(request: Request, payload: dict = Body(...)) -> dict:
         service = _service(request)
+        payload = dict(payload)
+        sent_revision = payload.pop("_revision", None)
         async with _config_lock:
+            if sent_revision and sent_revision != config_module.revision():
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "the settings changed since this page loaded; reload the page and apply your edit again",
+                )
             current = service.cfg.model_dump(mode="json")
             merged = _merge(current, payload)
             if isinstance(payload.get("web"), dict) and payload["web"].get("password") == "":
@@ -478,8 +513,17 @@ def build_router() -> APIRouter:
                 )
             try:
                 new_cfg = Config.model_validate(merged)
+            except ValidationError as exc:
+                # Paths and messages only. pydantic's own text quotes the value
+                # that failed, which can be a secret typed into the wrong box.
+                detail = "; ".join(
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                )
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {detail}") from exc
             except Exception as exc:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, f"invalid config: {exc}") from exc
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, f"invalid config ({type(exc).__name__})"
+                ) from exc
 
             problems = config_module.url_problems(new_cfg)
             if problems:
@@ -489,15 +533,40 @@ def build_router() -> APIRouter:
                 config_module.save(new_cfg)
             except config_module.ConfigReadOnly as exc:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-            await service.reload()
+            # Applied once the running scan ends; the file is already saved.
+            service.request_reload()
         # An env-pinned field is reapplied by load(), so a save that touched one
         # silently did nothing. Say so instead of reporting a clean success.
         ignored = _pinned_in_payload(payload)
         return {
             "ok": True,
-            "config": _redact_config(service.cfg),
+            # What was saved, with env overrides applied, not the running copy,
+            # which only catches up when the current scan ends.
+            "config": {**_redact_config(config_module.load()), "revision": config_module.revision()},
             "ignored": ignored,
         }
+
+    @router.delete("/trackers/{tracker_id}", dependencies=guarded)
+    async def remove_tracker(request: Request, tracker_id: str) -> dict:
+        """Delete a tracker's saved settings.
+
+        One that Prowlarr supplied is also put on its exclude list, or the next
+        sync would import it again.
+        """
+        service = _service(request)
+        async with _config_lock:
+            cfg = service.cfg.model_copy(deep=True)
+            tracker = cfg.trackers.pop(tracker_id, None)
+            if tracker is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "no such tracker is configured")
+            if tracker.source == "prowlarr" and tracker_id not in cfg.prowlarr.excluded:
+                cfg.prowlarr.excluded.append(tracker_id)
+            try:
+                config_module.save(cfg)
+            except config_module.ConfigReadOnly as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+            service.request_reload(sync_prowlarr=False)
+        return {"ok": True, "excluded": tracker_id in cfg.prowlarr.excluded}
 
     @router.get("/plugins", dependencies=guarded)
     async def plugins(request: Request) -> dict:

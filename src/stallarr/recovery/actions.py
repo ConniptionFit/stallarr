@@ -17,6 +17,9 @@ from ..utils import infohash_from_torrent, redact_secrets
 
 log = logging.getLogger(__name__)
 
+#: Strong references to fire-and-forget tasks, which the loop only holds weakly.
+_background: set[asyncio.Task] = set()
+
 
 async def resume(client: TorrentClient, torrent: Torrent, **_) -> ActionResult:
     await client.resume(torrent.infohash)
@@ -134,10 +137,23 @@ async def toggle(
     """Stop/start cycle — clears wedged libtorrent session state."""
     delay = recovery_cfg.toggle_pause_seconds if recovery_cfg else 10
     await client.pause(torrent.infohash)
-    await asyncio.sleep(delay)
-    await client.resume(torrent.infohash)
-    await client.reannounce(torrent.infohash)
-    return ActionResult(ActionKind.TOGGLE, True, f"paused for {delay}s and resumed")
+
+    async def finish() -> None:
+        # Off the scan: sleeping here held every later torrent for `delay`
+        # seconds. If the process dies in between, the torrent is left stopped
+        # under our own tag, which the next scan reads as "stopped unexpectedly"
+        # and resumes.
+        await asyncio.sleep(delay)
+        try:
+            await client.resume(torrent.infohash)
+            await client.reannounce(torrent.infohash)
+        except ClientError as exc:
+            log.warning("could not resume %s after the toggle: %s", torrent.name, exc)
+
+    task = asyncio.create_task(finish(), name="stallarr-toggle-resume")
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return ActionResult(ActionKind.TOGGLE, True, f"stopped; resuming in {delay}s")
 
 
 async def replace_torrent(

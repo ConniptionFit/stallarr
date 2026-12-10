@@ -99,6 +99,9 @@ class StallarrService:
 
         self.last_scan = ScanSummary()
         self.last_diagnoses: list[Diagnosis] = []
+        #: Every torrent the last scan diagnosed (healthy or not), so the Torrents
+        #: tab can tell "healthy as of the scan" from "added since" (A-05).
+        self.last_scanned: set[str] = set()
         self.client_status: dict[str, Any] = {"connected": False, "detail": "not started"}
         self.tracker_status: dict[str, dict[str, Any]] = {}
         #: Requirements the tracker raised that match nothing in the client.
@@ -141,6 +144,13 @@ class StallarrService:
         self._display_cache: dict[tuple[str, str], tuple[Any, float, bool, Any]] = {}
         self._display_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
+        #: False until the first build has finished; see `start`.
+        self.ready = False
+        self._startup_task: asyncio.Task | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._reload_task: asyncio.Task | None = None
+        self._reload_again = False
+        self._reload_sync = False
         self._scan_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -150,9 +160,26 @@ class StallarrService:
     # --- lifecycle ------------------------------------------------------------
 
     async def start(self) -> None:
+        """Return as soon as the database is open; the network work follows.
+
+        The Prowlarr sync probes unknown sites one after another and qBittorrent
+        and every tracker are contacted too, which together can outlast a
+        container health check. Doing it before the web server listens meant a
+        slow site got the container restarted into the same wait. The server now
+        answers `/health` at once; `ready` flips when the set-up is built.
+        """
         await db.init()
-        await self._auto_sync_prowlarr()
-        await self._build()
+        self._startup_task = asyncio.create_task(self._startup(), name="stallarr-startup")
+
+    async def _startup(self) -> None:
+        try:
+            await self._auto_sync_prowlarr()
+            await self._build()
+        except Exception:
+            log.exception("start-up did not complete; running with what could be built")
+        self.ready = True
+        if self._stopping:
+            return
         self._task = asyncio.create_task(self._loop(), name="stallarr-scan-loop")
         self._prowlarr_task = asyncio.create_task(
             self._prowlarr_loop(), name="stallarr-prowlarr-sync"
@@ -161,6 +188,10 @@ class StallarrService:
 
     async def stop(self) -> None:
         self._stopping = True
+        if self._startup_task is not None:
+            self._startup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._startup_task
         await self.discovery.stop()
         self._wake.set()
         for task in (self._task, self._prowlarr_task):
@@ -177,6 +208,8 @@ class StallarrService:
                 await asyncio.wait_for(asyncio.shield(self._alert_task), timeout=20)
             except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                 self._alert_task.cancel()
+        if self._reload_task is not None:
+            self._reload_task.cancel()
         await self._teardown()
         await self.notifier.close()
 
@@ -189,26 +222,57 @@ class StallarrService:
         await self.router.close()
         await self.arrs.close()
 
-    async def _build(self) -> None:
-        """(Re)create the client, plugins and engine from current config."""
-        await self._teardown()
+    async def _build(
+        self,
+        *,
+        client: bool = True,
+        router: bool = True,
+        arrs: bool = True,
+        engine: bool = True,
+        probe: bool = True,
+    ) -> None:
+        """(Re)create the parts of the running set-up that the config touches.
+
+        Everything by default, which is what start-up wants. A save passes only
+        the parts whose settings changed, so changing the log level or a
+        notification channel no longer reconnects qBittorrent and probes every
+        tracker. `probe=False` leaves the tracker health sweep to the caller.
+        """
         register_secrets(self.cfg.model_dump(mode="json"))
 
-        self.client = build_client(self.cfg)
-        self.router = TrackerRouter(load_plugins(self.cfg))
-        self.arrs = ArrRouter(self.cfg.arr)
-        self.engine = RecoveryEngine(self.client, self.router, self.cfg.recovery)
+        if client and self.client:
+            try:
+                await self.client.close()
+            except Exception:
+                log.debug("error closing client", exc_info=True)
+        if router:
+            await self.router.close()
+        if arrs:
+            await self.arrs.close()
 
-        try:
-            await self.client.connect()
-            version = await self.client.version()
-            self.client_status = {"connected": True, "detail": f"qBittorrent {version}"}
-            log.info("connected to qBittorrent %s", version)
-        except ClientError as exc:
-            self.client_status = {"connected": False, "detail": str(exc)}
-            log.error("torrent client unavailable: %s", exc)
+        if client:
+            self.client = build_client(self.cfg)
+        if router:
+            self.router = TrackerRouter(load_plugins(self.cfg))
+        if arrs:
+            self.arrs = ArrRouter(self.cfg.arr)
+        # The engine holds the client, the router and the recovery settings, so
+        # a new one of any of them needs a new engine.
+        if engine or client or router:
+            self.engine = RecoveryEngine(self.client, self.router, self.cfg.recovery)
 
-        await self.refresh_tracker_status()
+        if client:
+            try:
+                await self.client.connect()
+                version = await self.client.version()
+                self.client_status = {"connected": True, "detail": f"qBittorrent {version}"}
+                log.info("connected to qBittorrent %s", version)
+            except ClientError as exc:
+                self.client_status = {"connected": False, "detail": str(exc)}
+                log.error("torrent client unavailable: %s", exc)
+
+        if router and probe:
+            await self.refresh_tracker_status()
 
     def _queue_alerts(self, alerts: list[tuple[Diagnosis, ActionResult | None]]) -> None:
         """Send a scan's alerts without holding the scan, in order, one task at a time."""
@@ -244,19 +308,83 @@ class StallarrService:
         """
         from .web import oidc
 
-        self.cfg = config_module.load()
-        # A corrected issuer must take effect on save, not an hour later when
-        # the discovery cache happens to expire.
-        oidc.forget_discovery()
-        if sync_prowlarr:
-            await self._auto_sync_prowlarr()
-        await self.notifier.close()
-        self.notifier = Notifier(self.cfg.notify, self.cfg.web.base_url)
-        logging.getLogger("stallarr").setLevel(self.cfg.log_level.upper())
-        await self._build()
-        self.trigger_scan()
-        # A changed tracker list or filter should show up now, not next hour.
-        self.discovery.trigger()
+        old = self.cfg.model_dump(mode="json")
+        new_cfg = config_module.load()
+        new = new_cfg.model_dump(mode="json")
+        changed = {key for key in new if new[key] != old.get(key)}
+        self.cfg = new_cfg
+        if any(key.startswith("oidc_") for key in new["web"] if new["web"][key] != old["web"].get(key)):
+            # A corrected issuer must take effect on save, not an hour later
+            # when the discovery cache happens to expire.
+            oidc.forget_discovery()
+
+        # Prowlarr is asked only when its own settings changed, or on request.
+        synced = False
+        if sync_prowlarr and "prowlarr" in changed:
+            synced = await self._auto_sync_prowlarr()
+
+        if "notify" in changed or old["web"].get("base_url") != new["web"].get("base_url"):
+            await self.notifier.close()
+            self.notifier = Notifier(self.cfg.notify, self.cfg.web.base_url)
+        if "log_level" in changed:
+            logging.getLogger("stallarr").setLevel(self.cfg.log_level.upper())
+
+        rebuild_client = "qbittorrent" in changed
+        rebuild_router = bool({"trackers", "prowlarr"} & changed) or synced
+        rebuild_arrs = "arr" in changed
+        rebuild_engine = "recovery" in changed
+        if rebuild_client or rebuild_router or rebuild_arrs or rebuild_engine:
+            # Under the scan lock: closing an HTTP client the scan is using
+            # fails the scan in progress (E-23). Waits for it to end.
+            async with self._scan_lock:
+                await self._build(
+                    client=rebuild_client,
+                    router=rebuild_router,
+                    arrs=rebuild_arrs,
+                    engine=rebuild_engine,
+                    probe=False,
+                )
+            if rebuild_router:
+                # The sweep can take a while on a slow site, and nobody is
+                # waiting for it: the pills catch up when it finishes.
+                self._spawn(self.refresh_tracker_status())
+
+        if changed - {"web", "notify", "log_level", "history_retention_days"}:
+            self.trigger_scan()
+        if {"trackers", "discovery"} & changed:
+            # A changed tracker list or filter should show up now, not next hour.
+            self.discovery.trigger()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def request_reload(self, *, sync_prowlarr: bool = True) -> None:
+        """Apply a saved change in the background and return at once.
+
+        Saving waited for the whole rebuild, and the rebuild waits for a scan in
+        flight, so Save could hang for minutes. The file is already written; the
+        change is applied when the running scan ends. Requests made meanwhile
+        are folded into one.
+        """
+        self._reload_sync = self._reload_sync or sync_prowlarr
+        if self._reload_task is not None and not self._reload_task.done():
+            self._reload_again = True
+            return
+
+        async def run() -> None:
+            while True:
+                self._reload_again = False
+                sync, self._reload_sync = self._reload_sync, False
+                try:
+                    await self.reload(sync_prowlarr=sync)
+                except Exception:
+                    log.exception("applying the saved settings failed")
+                if not self._reload_again:
+                    return
+
+        self._reload_task = asyncio.create_task(run(), name="stallarr-reload")
 
     async def _auto_sync_prowlarr(self) -> bool:
         """Pull new trackers and refreshed keys from Prowlarr, if switched on.
@@ -460,6 +588,7 @@ class StallarrService:
         summary.total = len(torrents)
         self.library = library_stats(torrents, self.router)
         diagnoses: list[Diagnosis] = []
+        scanned: set[str] = set()
         # Chosen before the loop so the oldest checks go first: picking as we go
         # would spend the budget on whatever the client happened to list first.
         recheck = await self._recheck_candidates(torrents, ignored)
@@ -505,6 +634,7 @@ class StallarrService:
 
             plugin = self.router.for_hosts(torrent.tracker_hosts)
             diagnosis = diagnose_local(torrent, self.cfg.rules, plugin)
+            scanned.add(torrent.infohash)
             bucket = tracker_of(diagnosis)
             tracker_totals[bucket] = tracker_totals.get(bucket, 0) + 1
 
@@ -635,6 +765,7 @@ class StallarrService:
         summary.finished_at = time.time()
         self.last_scan = summary
         self.last_diagnoses = diagnoses
+        self.last_scanned = scanned
         await self._refresh_disk()
         await self._record_snapshot(summary)
         log.info(

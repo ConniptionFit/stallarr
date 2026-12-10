@@ -369,3 +369,5 @@ td.name a:hover { border-bottom-color: currentColor; }
   #tracker-picker { min-width: 0; width: 100%; }
   .stat-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 }
+
+button.small { padding: 2px 8px; font-size: 0.8rem; margin-left: 8px; }

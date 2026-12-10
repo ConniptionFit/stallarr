@@ -11,6 +11,7 @@ can show those fields as read-only instead of pretending the edit took.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -330,6 +331,9 @@ class ProwlarrConfig(BaseModel):
     enabled: bool = False
     url: str = ""
     api_key: str = ""
+    #: Tracker ids the user removed. A sync skips them, or the next run would
+    #: bring back a tracker that was deleted on purpose (A-02).
+    excluded: list[str] = Field(default_factory=list)
     #: Re-import at startup, on every config save, and every
     #: `sync_interval_minutes`, so new trackers and rotated keys land without a
     #: click. Overwrites API keys and URLs with Prowlarr's; never touches
@@ -838,6 +842,19 @@ def _pin_to_previous(payload: dict) -> dict:
         else:
             cursor[parts[-1]] = old
     return payload
+
+
+def revision() -> str:
+    """A token that changes whenever config.json does.
+
+    The settings form sends it back with a save, and a save made against an
+    older one is refused: a tab left open for a day would otherwise overwrite
+    everything changed since with its stale copy of every field (A-06).
+    """
+    try:
+        return hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
 
 
 def hash_web_password(cfg: Config) -> bool:

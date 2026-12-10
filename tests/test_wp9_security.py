@@ -284,6 +284,7 @@ def client(monkeypatch, tmp_path):
     app.state.service = types.SimpleNamespace(
         cfg=cfg,
         client_status={},
+        ready=True,
         last_scan=types.SimpleNamespace(finished_at=0),
     )
     return TestClient(app)

@@ -392,7 +392,7 @@ async def get_history(
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     params.append(limit)
     return await asyncio.to_thread(
-        _rows, f"SELECT * FROM history {clause} ORDER BY ts DESC LIMIT ?", tuple(params)
+        _rows, f"SELECT * FROM history {clause} ORDER BY ts DESC, id DESC LIMIT ?", tuple(params)
     )
 
 
@@ -478,6 +478,15 @@ async def repair_stats(days: int = 7) -> dict[str, Any]:
 async def prune_history(retention_days: int) -> None:
     cutoff = int(time.time()) - retention_days * 86400
     await asyncio.to_thread(_exec, "DELETE FROM history WHERE ts < ?", (cutoff,))
+    # Neither table was ever pruned. Dedupe stamps only matter inside the dedupe
+    # window, and an attempt row not touched for the whole retention period
+    # belongs to a torrent that is long gone or long healthy.
+    await asyncio.to_thread(_exec, "DELETE FROM notified WHERE last_at < ?", (cutoff,))
+    await asyncio.to_thread(
+        _exec,
+        "DELETE FROM attempts WHERE last_at < ? AND action != 'escalate'",
+        (cutoff,),
+    )
 
 
 # --- tracker verification -----------------------------------------------------

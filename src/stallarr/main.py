@@ -93,7 +93,10 @@ def create_app() -> FastAPI:
     async def health() -> dict:
         service: StallarrService = app.state.service
         return {
-            "status": "ok",
+            # 200 either way: the point is that the server answers while the
+            # network work is still running. "starting" lasts until the first
+            # scan has finished.
+            "status": "ok" if service.ready and service.last_scan.finished_at else "starting",
             "client_connected": bool(service.client_status.get("connected")),
             "last_scan_at": service.last_scan.finished_at,
         }
