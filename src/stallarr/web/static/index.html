@@ -58,7 +58,7 @@
 
   <div id="conn-chip" class="glass card danger-card" role="status" hidden></div>
   <nav class="tabs">
-    <button class="tab active" data-tab="dashboard" aria-selected="true">Dashboard</button>
+    <button class="tab active" data-tab="dashboard" aria-selected="true">Home</button>
     <button class="tab" data-tab="torrents" aria-selected="false" tabindex="-1">Torrents</button>
     <button class="tab" data-tab="history" aria-selected="false" tabindex="-1">History</button>
     <button class="tab" data-tab="deletions" aria-selected="false" tabindex="-1">Deleted</button>
@@ -78,7 +78,17 @@
   <main>
     <!-- Dashboard -->
     <section class="panel active" id="tab-dashboard">
-      <div id="stat-sections"></div>
+      <div class="glass card home-hero" id="home-hero">
+        <div class="home-hero-text">
+          <p class="muted" id="home-scanline"></p>
+          <h2 id="home-title">Loading…</h2>
+          <div class="home-chips" id="home-chips"></div>
+        </div>
+        <div class="home-hero-action">
+          <button class="primary" id="home-repair-all" hidden></button>
+          <span class="muted" id="home-repair-note" hidden></span>
+        </div>
+      </div>
       <div class="glass card danger-card" id="breaker-card" hidden>
         <div class="card-head">
           <h2>Deletion held back</h2>
@@ -92,45 +102,20 @@
         </div>
       </div>
 
-      <div class="glass card" id="condemned-card" hidden>
+      <div class="home-tiles" id="home-tiles"></div>
+      <div id="home-queue"></div>
+
+      <div class="glass card" id="home-recent" hidden>
         <div class="card-head">
-          <h2>Queued for deletion</h2>
-          <span class="muted" id="condemned-meta"></span>
+          <h2>What stallarr did lately</h2>
+          <a href="#history" class="muted" data-goto="history">All activity</a>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Torrent</th><th>Tracker</th><th>Size</th><th>Condemned</th><th>Status</th><th></th></tr>
-            </thead>
-            <tbody id="condemned-body"></tbody>
-          </table>
-        </div>
-        <p class="muted note">
-          “Keep” spares a torrent permanently — it is added to the ignore list, so no
-          later scan will re-condemn it.
-        </p>
+        <ul class="home-recent" id="home-recent-list"></ul>
       </div>
 
-      <div class="glass card" id="dead-card" hidden>
-        <div class="card-head">
-          <h2>Downloads that will never finish</h2>
-          <span class="muted" id="dead-meta"></span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Torrent</th><th>Tracker</th><th>Done</th><th>Downloaded</th><th>No data for</th><th>Sonarr/Radarr</th><th>Status</th></tr>
-            </thead>
-            <tbody id="dead-body"></tbody>
-          </table>
-        </div>
-        <p class="muted note">
-          A download is dead after moving no data for the configured hours while its
-          tracker answers and reports no seeders. One is only removed when nothing is
-          owed on it; anything that could count towards a hit-and-run is kept.
-        </p>
-      </div>
-
+      <details class="glass card home-more" id="home-more">
+        <summary><h2>All numbers</h2> <span class="muted">upload, ratio, repairs, trends and seeding obligations</span></summary>
+        <div id="stat-sections"></div>
       <div class="glass card" id="trend-card" hidden>
         <div class="card-head">
           <h2>Trend</h2>
@@ -208,32 +193,7 @@
         </div>
         <p class="muted note" id="seeding-recent"></p>
       </div>
-      <div class="glass card" id="seeding-unmatched-card" hidden>
-        <div class="card-head">
-          <h2>Seeding owed on torrents you don't have</h2>
-          <span class="muted">Nothing here can be repaired automatically — the data isn't in your client.</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Tracker</th><th>Torrent</th><th>Owed</th></tr></thead>
-            <tbody id="seeding-unmatched-body"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="glass card">
-        <div class="card-head">
-          <h2>Open issues</h2>
-          <span class="muted" id="issues-meta"></span>
-        </div>
-        <div class="table-wrap">
-          <table id="issues-table">
-            <thead>
-              <tr><th>Sev</th><th>Torrent</th><th>Problem</th><th>Tracker</th><th>Actions</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </div>
+      </details>
     </section>
 
     <!-- Torrents -->
@@ -546,6 +506,7 @@
 <script src="/static/js/auth.js"></script>
 <script src="/static/js/tabs.js"></script>
 <script src="/static/js/dashboard.js"></script>
+<script src="/static/js/home.js"></script>
 <script src="/static/js/torrents.js"></script>
 <script src="/static/js/seeding.js"></script>
 <script src="/static/js/discover.js"></script>
