@@ -446,7 +446,12 @@ Three options, set under **Settings → Web**:
 
 - **Nothing** (default) — the dashboard and API are open. Fine on a trusted LAN,
   not fine anywhere else.
-- **A password** — one shared secret, HMAC-signed session cookie.
+- **A password** — one shared secret, stored as a salted scrypt hash (a plain
+  password in an older config is converted on the next start and never written
+  back), HMAC-signed session cookie. Ten failed logins from one address lock it
+  out for five minutes; failed logins and every change made through the API are
+  logged. A login lasts 30 days, or `web.session_hours`; **Sign out everywhere**
+  ends every session by changing the signing secret.
 - **Single sign-on (OIDC)** — Authentik, Keycloak, Authelia, or any OIDC
   provider. Fill in the issuer URL, client ID and client secret, and register
   `<your base url>/api/auth/sso/callback` as the redirect URI at the provider.
@@ -457,6 +462,13 @@ Password and SSO can both be on; either gets you in. stallarr runs the OIDC flow
 itself rather than trusting proxy headers, so the login holds however the
 container is reached — published port and docker network included, not just
 through your reverse proxy.
+
+SSO sessions last 12 hours by default, because group membership is checked at
+login only. While no password or SSO is set, the dashboard shows a banner saying
+so, and requests whose `Origin` is another site are refused. Behind a proxy,
+list its address under `web.trusted_proxies` so the log and the lockout see the
+real caller, and list any extra host name you reach it on under
+`web.allowed_hosts` (only checked while the instance is open).
 
 > If you enable SSO with no password and the provider then breaks, set
 > `STALLARR_WEB_PASSWORD` in your compose file to get back in — an env var beats
@@ -601,7 +613,9 @@ GET  /metrics                          Prometheus, when web.metrics_enabled
 ### Metrics
 
 Off by default. `web.metrics_enabled` serves Prometheus gauges at `/metrics`
-with **no authentication** — Prometheus has no session to present. It exports
+with **no authentication** unless you set `web.metrics_token`; Prometheus then
+sends it as `authorization: { type: Bearer, credentials: <token> }` in the
+scrape config. It exports
 counts only: no torrent names, no infohashes, nothing from config. It is opt-in
 because the labels name the private trackers this host is on, which is more than
 an open endpoint should volunteer.

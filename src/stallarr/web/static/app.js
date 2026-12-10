@@ -160,6 +160,10 @@ async function boot() {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#logout').hidden = !status.auth_required;
+  $('#logout-all').hidden = !status.auth_required;
+  // Open instances say so on every page: anything that can reach the port has
+  // the whole API.
+  $('#open-banner').hidden = status.auth_required;
   $('#whoami').textContent = status.user && status.user !== 'local' ? status.user : '';
   $('#whoami').hidden = !$('#whoami').textContent;
   // meta first: renderSettings needs env_pinned to know what to lock.
@@ -186,6 +190,12 @@ $('#login-form').addEventListener('submit', async (event) => {
 
 $('#logout').addEventListener('click', async () => {
   await api('/auth/logout', { method: 'POST' });
+  location.reload();
+});
+
+$('#logout-all').addEventListener('click', async () => {
+  if (!window.confirm('Sign out every browser, including this one?')) return;
+  await api('/auth/logout-all', { method: 'POST' });
   location.reload();
 });
 
@@ -1911,7 +1921,7 @@ const SETTINGS_SCHEMA = [
   { path: 'notify.telegram_chat_id', label: 'Telegram chat ID' },
   { path: 'notify.ntfy_enabled', label: 'ntfy enabled', type: 'checkbox' },
   { path: 'notify.ntfy_url', label: 'ntfy server' },
-  { path: 'notify.ntfy_topic', label: 'ntfy topic' },
+  { path: 'notify.ntfy_topic', label: 'ntfy topic (hidden while no token protects it)', type: 'password' },
   { path: 'notify.ntfy_token', label: 'ntfy access token (optional)', type: 'password' },
   { path: 'notify.ntfy_username', label: 'ntfy username (optional)' },
   { path: 'notify.ntfy_password', label: 'ntfy password (optional)', type: 'password' },
@@ -1922,6 +1932,10 @@ const SETTINGS_SCHEMA = [
   { group: 'Web' },
   { path: 'web.password', label: 'WebUI password (blank = open)', type: 'password' },
   { path: 'web.base_url', label: 'External base URL' },
+  { path: 'web.allowed_hosts', label: 'Other host names this is reached on (needed only while open)', type: 'list' },
+  { path: 'web.trusted_proxies', label: 'Reverse proxy addresses whose X-Forwarded-For is trusted', type: 'list' },
+  { path: 'web.session_hours', label: 'Login lasts (hours; 0 = 720 password, 12 SSO)', type: 'number' },
+  { path: 'web.metrics_token', label: 'Bearer token required at /metrics (blank = open)', type: 'password' },
 
   { group: 'Single sign-on (OIDC)' },
   { path: 'web.oidc_enabled', label: 'SSO enabled', type: 'checkbox' },

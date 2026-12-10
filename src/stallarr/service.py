@@ -38,7 +38,7 @@ from .recovery.redownload import attempt_key as redownload_key
 from .stats import download_headroom, library_stats, problems_by_ailment
 from .trackers import TrackerRouter, load_plugins
 from .trackers.base import Capability, TrackerError
-from .utils import normalise_release, redact_secrets
+from .utils import normalise_release, redact_secrets, register_secrets
 
 log = logging.getLogger(__name__)
 
@@ -192,6 +192,7 @@ class StallarrService:
     async def _build(self) -> None:
         """(Re)create the client, plugins and engine from current config."""
         await self._teardown()
+        register_secrets(self.cfg.model_dump(mode="json"))
 
         self.client = build_client(self.cfg)
         self.router = TrackerRouter(load_plugins(self.cfg))

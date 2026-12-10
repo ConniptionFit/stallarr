@@ -402,7 +402,23 @@ class WebConfig(BaseModel):
     #: Blank disables password login. With SSO configured that is the normal
     #: state; with neither set, the API is open.
     password: str = ""
+    #: Salted scrypt hash of the password (see `passwords.py`). Written in place
+    #: of `password` the first time a config with a plain one is loaded or
+    #: saved; `password` is then blank on disk. An env-supplied password stays
+    #: in memory only.
+    password_hash: str = ""
     session_secret: str = ""
+    #: How long a login lasts. 0 = the default: 30 days for a password login,
+    #: 12 hours for SSO, whose group membership is only checked at login.
+    session_hours: int = Field(0, ge=0, le=24 * 365)
+    #: Extra host names this instance may be reached on. Only consulted while
+    #: no authentication is configured; see `web/security.py`.
+    allowed_hosts: list[str] = Field(default_factory=list)
+    #: Reverse proxies whose X-Forwarded-For is believed, for the source address
+    #: in the audit log and the login throttle.
+    trusted_proxies: list[str] = Field(default_factory=list)
+    #: Bearer token Prometheus presents at /metrics. Blank = open, as before.
+    metrics_token: str = ""
     #: External URL the dashboard is reached on. Also the default source of the
     #: OIDC redirect URI, so set it before turning SSO on behind a proxy.
     base_url: str = ""
@@ -749,6 +765,7 @@ def load() -> Config:
 
     cfg = _validate_clamping(_apply_env(data))
     dirty = _migrate_ladder(cfg)
+    dirty = hash_web_password(cfg) or dirty
     if cfg.recovery.redownload_tag == LEGACY_REDOWNLOAD_TAG:
         # The old default carried the `stallarr:` prefix, which made a user's
         # pause on a re-downloaded torrent read as stallarr's own.
@@ -823,9 +840,25 @@ def _pin_to_previous(payload: dict) -> dict:
     return payload
 
 
+def hash_web_password(cfg: Config) -> bool:
+    """Replace a plain web password with its scrypt hash. True if it changed.
+
+    A password that arrives through `STALLARR_WEB_PASSWORD` is left alone: it
+    lives in the environment and must never be copied to the file (E-32).
+    """
+    if not cfg.web.password or "web.password" in env_pinned_paths():
+        return False
+    from .passwords import hash_password
+
+    cfg.web.password_hash = hash_password(cfg.web.password)
+    cfg.web.password = ""
+    return True
+
+
 def save(cfg: Config) -> None:
     if LOAD_ERROR:
         raise ConfigReadOnly(LOAD_ERROR)
+    hash_web_password(cfg)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with _lock:
         payload = json.dumps(_pin_to_previous(cfg.model_dump(mode="json")), indent=2)

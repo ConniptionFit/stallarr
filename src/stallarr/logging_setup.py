@@ -7,7 +7,21 @@ import time
 from collections import deque
 from typing import Any
 
+from .utils import redact_secrets
+
 _BUFFER: deque[dict[str, Any]] = deque(maxlen=500)
+
+
+class RedactingFormatter(logging.Formatter):
+    """Scrubs the finished line, tracebacks included, on every handler.
+
+    The three redaction choke points cover what stallarr writes on purpose; this
+    covers everything else, such as a library logging the URL it just failed on,
+    and `/api/logs` serves this buffer to the browser (S-08).
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 
 
 class RingBufferHandler(logging.Handler):
@@ -38,13 +52,13 @@ def setup(level: str = "INFO") -> None:
     root = logging.getLogger()
     root.setLevel(logging.WARNING)  # keep third-party libraries quiet
 
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+    fmt = RedactingFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
 
     stream = logging.StreamHandler()
     stream.setFormatter(fmt)
 
     ring = RingBufferHandler()
-    ring.setFormatter(logging.Formatter("%(message)s"))
+    ring.setFormatter(RedactingFormatter("%(message)s"))
 
     for handler in list(root.handlers):
         root.removeHandler(handler)

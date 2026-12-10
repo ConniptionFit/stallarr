@@ -128,3 +128,58 @@ def test_a_discord_webhook_token_is_stripped_from_an_error():
 
     assert secret not in out
     assert "discord.com" in out
+
+
+# --- S-08: wider shapes and configured literals --------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "GET https://t.example/x?authkey=abcd1234&foo=1",
+        "GET https://t.example/x?pid=deadbeefcafe",
+        "GET https://t.example/x?key=zzzz9999",
+        "GET https://t.example/x?secret=s3cr3t",
+        "GET https://t.example/x?password=hunter2&a=b",
+        "GET https://t.example/x?pass=hunter2",
+        "announce https://t.example/announce/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123",
+        "announce https://t.example/announce/123e4567-e89b-12d3-a456-426614174000",
+        "announce https://t.example/announce/Ab3_dEf-Gh1JkLmNoPqRsTuVwXyZ0123",
+    ],
+)
+def test_wider_credential_shapes_are_stripped(text):
+    cleaned = redact_secrets(text)
+
+    for fragment in ("abcd1234", "deadbeefcafe", "zzzz9999", "s3cr3t", "hunter2", "0123456789abcdef0123", "123e4567", "Ab3_dEf"):
+        assert fragment not in cleaned
+
+
+def test_a_configured_secret_is_removed_wherever_it_appears():
+    from stallarr import utils
+
+    utils.register_secrets({"web": {"oidc_client_secret": "plain-words-secret"}, "log_level": "INFO"})
+    try:
+        assert "plain-words-secret" not in redact_secrets("provider said: plain-words-secret is wrong")
+        assert redact_secrets("log_level INFO") == "log_level INFO"
+    finally:
+        utils.register_secrets({})
+
+
+def test_short_configured_values_are_not_replaced():
+    from stallarr import utils
+
+    utils.register_secrets({"web": {"password": "abc"}})
+    try:
+        assert redact_secrets("abc def") == "abc def"
+    finally:
+        utils.register_secrets({})
+
+
+def test_the_log_formatter_scrubs_tracebacks_and_ring_buffer_lines():
+    import logging
+
+    from stallarr.logging_setup import RedactingFormatter
+
+    record = logging.LogRecord("x", logging.ERROR, "f", 1, "failed https://h/?authkey=abc12345", (), None)
+
+    assert "abc12345" not in RedactingFormatter("%(message)s").format(record)
