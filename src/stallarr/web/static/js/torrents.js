@@ -33,6 +33,11 @@ function refreshTorrentFilterOptions(torrents) {
   const ailments = [...new Set(torrents.flatMap((t) => t.findings.map((f) => f.ailment)))].sort();
 
   syncOptions($('#torrent-tracker'), trackers, 'all trackers');
+  // "Show its torrents" on a Trackers card lands here with a site to filter by.
+  if (state.pendingTrackerFilter && trackers.includes(state.pendingTrackerFilter)) {
+    $('#torrent-tracker').value = state.pendingTrackerFilter;
+    state.pendingTrackerFilter = null;
+  }
   syncOptions($('#torrent-ailment'), ailments, 'all problems');
 }
 

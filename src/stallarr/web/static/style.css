@@ -543,3 +543,12 @@ table.queue td.name a { overflow-wrap: anywhere; }
 .drawer-history { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .drawer-more { margin-top: 18px; }
 .drawer-more > summary { cursor: pointer; color: var(--label); font-size: 13px; margin-bottom: 8px; }
+
+/* --- trackers: one card per site ---------------------------------------- */
+#tracker-stats .stat-grid { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.site-card { display: flex; flex-direction: column; }
+.site-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.site-head h3 { margin: 0 auto 0 0; font-size: 17px; font-weight: 650; color: var(--text); }
+.site-status { margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.site-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+#site-settings { scroll-margin-top: 16px; }

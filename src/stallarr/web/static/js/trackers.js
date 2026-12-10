@@ -83,7 +83,10 @@ function renderTrackerDetail(trackerStatus = {}) {
     || '<span class="muted">no capabilities — add credentials below</span>';
   const origin = plugin.builtin
     ? `<span class="muted">plugin file · ${esc(plugin.hosts.join(', ') || 'no hosts')}</span>`
-    : `<span class="pill warn">config-defined</span> <span class="muted">generic ${esc(cfg.plugin || 'unit3d')} driver · ${esc((cfg.hosts || []).join(', '))}</span>`;
+    : `<span class="pill warn">added from config</span> <span class="muted">${
+      (cfg.plugin || 'unit3d') === 'generic'
+        ? 'torrents only, no site calls'
+        : 'stock UNIT3D site'} · ${esc((cfg.hosts || []).join(', '))}</span>`;
 
   const saved = (state.config.trackers && state.config.trackers[plugin.id]) || {};
   const draft = state.trackerDraft[plugin.id] || {};
@@ -304,14 +307,14 @@ async function loadTrackerStats() {
   const stats = await api('/tracker-stats');
   const entries = Object.entries(stats);
   if (!entries.length) {
-    $('#tracker-stats').innerHTML = '<span class="muted">No trackers are enabled yet.</span>';
+    $('#tracker-stats').innerHTML = '<span class="muted">No sites are enabled yet. Pick one under Site settings, or add them from Prowlarr below.</span>';
     return;
   }
   $('#tracker-stats').innerHTML = `<div class="stat-grid">${entries.map(([id, s]) => {
     if (s.error) {
-      return `<div class="stat crit"><div class="value">!</div>
-        <div class="label">${esc(s.name || id)}</div>
-        <div class="sub">${esc(s.error)}</div></div>`;
+      return `<div class="stat site-card crit">${siteHead(id, s.name)}
+        <div class="value">!</div>
+        <div class="sub">${esc(s.error)}</div>${siteFoot(id)}</div>`;
     }
     // Seeding locally but not counted by the tracker: those announces are not
     // landing, so the torrents earn nothing. Worth surfacing loudly.
@@ -364,13 +367,59 @@ async function loadTrackerStats() {
 
     const alarms = warnings.map((w) => `<div class="warn-line">⚠ ${esc(w)}</div>`).join('');
     return `
-      <div class="stat ${cls}">
+      <div class="stat site-card ${cls}">
+        ${siteHead(id, s.name)}
         <div class="value">${s.ratio != null ? s.ratio.toFixed(2) : '—'}</div>
-        <div class="label">${esc(s.name || id)} · account ratio</div>
+        <div class="label">account ratio</div>
         <dl class="kv">${rows.join('')}</dl>
         ${alarms}
+        ${siteFoot(id)}
       </div>`;
   }).join('')}</div>`;
+  wireSiteCards($('#tracker-stats'));
+}
+
+/** A site card's title row: its name, then what needs attention on it. */
+function siteHead(id, name) {
+  const status = state.lastStatus || {};
+  const problems = (status.issues || []).filter((i) => i.tracker === id).length;
+  const owedRow = ((status.seeding || {}).by_tracker || []).find((r) => r.tracker === id);
+  const owed = owedRow ? owedRow.outstanding || 0 : 0;
+  const chips = [
+    owed ? `<span class="pill bad">${owed} seeding owed</span>` : '',
+    problems ? `<span class="pill warn">${problems} with problems</span>` : '',
+  ].join(' ');
+  return `<div class="site-head"><h3>${esc(name || id)}</h3>${chips}</div>`;
+}
+
+/** Whether stallarr can reach the site's API, and the card's buttons. */
+function siteFoot(id) {
+  const t = ((state.lastStatus || {}).trackers || {})[id];
+  let line = '';
+  if (t) {
+    line = t.ok
+      ? `<span class="ok-text">●</span> Site API answering${t.latency_ms != null ? ` (${t.latency_ms} ms)` : ''}`
+      : `<span class="muted">○</span> ${esc(t.detail || 'Site API not reachable')}`;
+  }
+  return `
+    <div class="site-status">${line}</div>
+    <div class="site-actions">
+      <button class="tiny" data-site-settings="${esc(id)}">Settings</button>
+      <button class="tiny ghost" data-site-torrents="${esc(id)}">Show its torrents</button>
+    </div>`;
+}
+
+function wireSiteCards(root) {
+  $$('[data-site-settings]', root).forEach((btn) => btn.addEventListener('click', () => {
+    captureTrackerDraft();
+    state.selectedTracker = btn.dataset.siteSettings;
+    renderPlugins(state.lastStatus);
+    $('#site-settings').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
+  $$('[data-site-torrents]', root).forEach((btn) => btn.addEventListener('click', () => {
+    state.pendingTrackerFilter = btn.dataset.siteTorrents;
+    selectTab('torrents');
+  }));
 }
 
 // --- prowlarr ---------------------------------------------------------------
