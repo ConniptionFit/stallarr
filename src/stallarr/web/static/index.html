@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
+  <script src="/static/js/theme.js"></script>
   <title>stallarr</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
@@ -44,6 +45,11 @@
     <div class="topbar-actions">
       <span class="pill" id="dry-run-pill" hidden>DRY RUN</span>
       <span class="muted" id="whoami" hidden></span>
+      <select id="theme-pick" aria-label="Theme">
+        <option value="system">System theme</option>
+        <option value="dark">Dark</option>
+        <option value="light">Light</option>
+      </select>
       <button id="scan-now" class="primary">Scan now</button>
       <button id="logout" class="ghost" hidden>Log out</button>
       <button id="logout-all" class="ghost" hidden title="Rotates the signing secret, ending every session">Sign out everywhere</button>
@@ -534,6 +540,20 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </div>
 
-<script src="/static/app.js"></script>
+<!-- Classic scripts sharing one global scope, loaded in this order: core
+     first (state and helpers), boot last (starts the app). -->
+<script src="/static/js/core.js"></script>
+<script src="/static/js/auth.js"></script>
+<script src="/static/js/tabs.js"></script>
+<script src="/static/js/dashboard.js"></script>
+<script src="/static/js/torrents.js"></script>
+<script src="/static/js/seeding.js"></script>
+<script src="/static/js/discover.js"></script>
+<script src="/static/js/drawer.js"></script>
+<script src="/static/js/history.js"></script>
+<script src="/static/js/trackers.js"></script>
+<script src="/static/js/settings.js"></script>
+<script src="/static/js/logs.js"></script>
+<script src="/static/js/boot.js"></script>
 </body>
 </html>

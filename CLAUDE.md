@@ -32,7 +32,11 @@ src/stallarr/
   stats.py            dashboard library totals, pure functions of the scan's data
   utils.py            bencode/infohash, normalise_release, redact_secrets, formatting
   logging_setup.py    stdout + in-memory ring buffer the UI's log view reads
-  web/routes.py       API; static/ (app.js, index.html, style.css, icon.svg) is the dashboard
+  web/routes.py       API; static/ (index.html, style.css, icon.svg, js/) is the dashboard
+  web/static/js/      classic scripts sharing one global scope, loaded in index.html's
+                      order: core.js (state, helpers) first, boot.js last; theme.js
+                      loads in <head> so the light theme never flashes dark
+scripts/demo_qbit.py  fake qBittorrent with a seeded library, for UI work and screenshots
   web/oidc.py         OIDC code flow;  web/metrics.py  hand-rolled Prometheus gauges
 assets/               icon sources (stallarr.svg, stallarr-mark.svg), avatar and
                       social-preview PNGs, LICENSE-lucide
@@ -43,6 +47,11 @@ PRs land. Forgejo (`git.pwrs.dev/powers/stallarr`, public) is a copy pushed from
 GitHub `main` after merges; never commit there directly, it gets overwritten.
 README, CLAUDE.md and ADDING_A_TRACKER.md are the only documentation; the
 wikis on both hosts are left empty on purpose, so a docs change is a normal PR.
+
+**Every colour in style.css is a token in `:root`.** The light theme is the
+`:root[data-theme="light"]` block and nothing else, so a literal colour added to
+a rule shows up dark-on-dark or light-on-light in one of the two themes. The
+choice is per browser (`localStorage`), not a config field.
 
 **The icon is derived from Lucide** (`shield` + `activity`, ISC License). Keep
 `assets/LICENSE-lucide` and the attribution comments in the SVGs and in

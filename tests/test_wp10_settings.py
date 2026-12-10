@@ -205,7 +205,7 @@ def test_the_page_and_static_files_must_be_revalidated():
 
 
 def _TestStatic(svc):
-    return _app(svc).get("/static/app.js")
+    return _app(svc).get("/static/js/core.js")
 
 
 # --- A-02, A-06 --------------------------------------------------------------
@@ -282,3 +282,17 @@ def test_removing_an_unknown_tracker_is_404(monkeypatch, tmp_path):
     _, client, _ = _config_app(monkeypatch, tmp_path)
 
     assert client.delete("/api/trackers/nope").status_code == 404
+
+
+def test_every_script_the_page_loads_exists():
+    # The dashboard is split into classic scripts listed in index.html; a
+    # renamed or missing file would only show up as a blank page.
+    import re
+
+    from stallarr.main import STATIC_DIR
+
+    html = (STATIC_DIR / "index.html").read_text()
+    scripts = re.findall(r'<script src="/static/([^"]+)"', html)
+    assert "js/core.js" in scripts and scripts[-1] == "js/boot.js"
+    for path in scripts:
+        assert (STATIC_DIR / path).is_file(), path
