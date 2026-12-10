@@ -140,11 +140,22 @@ async def test_tags_trackers_delete_and_export(version):
 
 async def test_a_failed_tracker_call_marks_trackers_unknown():
     """Q-06: an empty tracker list must not read as a healthy torrent."""
-    fake, client = await connected("5.2.3")
+    fake, client = await connected("4.6.7")
     fake.add(H)
     fake.fail_trackers_for.add(H)
     [torrent] = await client.list_torrents()
     assert torrent.trackers_known is False
+
+
+@pytest.mark.parametrize("version", ["5.1.4", "5.2.3", "5.3.1"])
+async def test_newer_clients_list_trackers_in_one_request(version):
+    """Q-07: includeTrackers replaces one /torrents/trackers call per torrent."""
+    fake, client = await connected(version)
+    fake.add(H)
+    [torrent] = await client.list_torrents()
+    paths = [c[1] for c in fake.calls]
+    assert not any("torrents/trackers" in p for p in paths)
+    assert torrent.trackers_known
 
 
 async def test_a_non_json_answer_is_a_client_error():
