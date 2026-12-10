@@ -89,6 +89,12 @@ class RuleConfig(BaseModel):
     #: limiter; this one stops the first scan after a restart from looking up
     #: every escalated torrent at once.
     recheck_escalated_max_per_scan: int = Field(5, ge=0)
+    #: A sick torrent is asked about at most once in this many minutes; in
+    #: between, the stored answer stands. 0 asks on every scan.
+    enrich_ttl_minutes: int = Field(60, ge=0, le=10080)
+    #: Ceiling on tracker lookups per tracker per scan, the rest waiting for a
+    #: later scan, least recently asked first. 0 means no ceiling.
+    enrich_max_per_tracker_per_scan: int = Field(20, ge=0, le=1000)
     #: Treat any paused torrent as a fault. Off by default so stallarr does not
     #: fight you over torrents you paused on purpose; it always acts on pauses
     #: it caused itself.

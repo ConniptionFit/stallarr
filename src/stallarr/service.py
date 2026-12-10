@@ -602,6 +602,9 @@ class StallarrService:
         confirm = await self._confirm_candidates(torrents, ignored, gone)
         #: Torrents a lookup answered "gone" for in *this* scan.
         confirmed_gone: set[str] = set()
+        #: Sick torrents the tracker may be asked about this scan (E-27), and
+        #: the ones whose answer from the last hour still stands.
+        lookups, fresh_answers = await self._lookup_plan(torrents, ignored, recheck, confirm, gone)
         #: One locally healthy torrent per tracker, for the control lookup.
         healthy_sample: dict[str, Torrent] = {}
         #: Torrents per tracker, healthy included — the denominator the deletion
@@ -652,9 +655,14 @@ class StallarrService:
                 or torrent.infohash in recheck
                 or torrent.infohash in confirm
             )
-            if not diagnosis.healthy and worth_asking:
-                if torrent.infohash in recheck:
-                    await db.mark_tried(torrent.infohash)
+            if not diagnosis.healthy and worth_asking and torrent.infohash in fresh_answers:
+                # Asked recently and the site had it: reuse that answer, which
+                # is what a live lookup would have done to the findings (E-27).
+                diagnosis.findings = [
+                    f for f in diagnosis.findings if f.ailment is not Ailment.UNREGISTERED
+                ]
+            elif not diagnosis.healthy and worth_asking and torrent.infohash in lookups:
+                await db.mark_tried(torrent.infohash)
                 answer = await enrich(diagnosis, plugin, self.cfg.rules)
                 if answer is not None:
                     await db.mark_verified(torrent.infohash, answer)
@@ -1038,6 +1046,55 @@ class StallarrService:
                 len(due),
             )
         return chosen
+
+    async def _lookup_plan(
+        self,
+        torrents: list[Torrent],
+        ignored: set[str],
+        recheck: set[str],
+        confirm: set[str],
+        gone: dict[str, int],
+    ) -> tuple[set[str], set[str]]:
+        """Which sick torrents get a tracker call this scan (E-27, PF-03).
+
+        Returns `(lookups, fresh)`. A torrent whose last lookup, answered or
+        not, is younger than `rules.enrich_ttl_minutes` is not asked again;
+        when the last answer was "exists" it is in `fresh` so the caller can
+        reuse it. Rechecks and confirmations bypass the TTL (they have their
+        own gates). The rest are capped per tracker, least recently asked
+        first, so a backlog drains over several scans instead of one long one.
+        """
+        rules = self.cfg.rules
+        ttl = rules.enrich_ttl_minutes * 60
+        cap = rules.enrich_max_per_tracker_per_scan
+        tried = await db.tried_map()
+        verified = await db.verified_map()
+        now = time.time()
+        forced = recheck | confirm
+        lookups: set[str] = set(forced)
+        fresh: set[str] = set()
+        by_tracker: dict[str, list[Torrent]] = {}
+        for torrent in torrents:
+            if torrent.infohash in forced or should_skip(torrent, rules, ignored):
+                continue
+            if self._already_escalated(torrent):
+                continue
+            plugin = self.router.for_hosts(torrent.tracker_hosts)
+            if diagnose_local(torrent, rules, plugin).healthy:
+                continue
+            last = max(tried.get(torrent.infohash, 0), verified.get(torrent.infohash, 0))
+            if ttl and now - last < ttl:
+                if now - verified.get(torrent.infohash, 0) < ttl and torrent.infohash not in gone:
+                    fresh.add(torrent.infohash)
+                continue
+            by_tracker.setdefault(plugin.id if plugin else "", []).append(torrent)
+        for group in by_tracker.values():
+            group.sort(key=lambda t: max(tried.get(t.infohash, 0), verified.get(t.infohash, 0)))
+            chosen = group[:cap] if cap else group
+            lookups.update(t.infohash for t in chosen)
+            if len(chosen) < len(group):
+                log.info("deferring %d tracker lookup(s) to later scans", len(group) - len(chosen))
+        return lookups, fresh
 
     def _can_look_up(self, torrent: Torrent) -> bool:
         """Can this torrent's tracker answer "does it still exist"?
