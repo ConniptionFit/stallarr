@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import re
+import unicodedata
 from typing import Any
 
 
@@ -146,8 +148,14 @@ def normalise_release(name: str) -> str:
     own listing against our client — never to decide two torrents are the same
     content, which needs an infohash.
     """
-    stem = re.sub(r"\.(torrent|mkv|mp4|avi|flac|mp3|iso)$", "", name.strip(), flags=re.IGNORECASE)
-    return re.sub(r"[^a-z0-9]", "", stem.lower())
+    stem = re.sub(
+        r"\.(torrent|mkv|mp4|avi|flac|mp3|iso)$", "", html.unescape(name).strip(), flags=re.IGNORECASE
+    )
+    # NFKD + casefold, keeping letters and digits of any script. Dropping every
+    # non-ASCII character made two names that differ only in, say, Cyrillic
+    # collide on one key. ASCII-only names normalise exactly as before.
+    folded = unicodedata.normalize("NFKD", stem).casefold()
+    return "".join(ch for ch in folded if ch.isalnum() and not unicodedata.combining(ch))
 
 
 def truncate(text: str, limit: int = 90) -> str:

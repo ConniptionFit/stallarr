@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from .. import __version__
 from ..config import TrackerConfig
 from ..models import (
     SeedingRequirement,
@@ -128,6 +129,10 @@ class TrackerPlugin:
         self._client: httpx.AsyncClient | None = None
         self._throttle = asyncio.Lock()
         self._last_request = 0.0
+        #: Monotonic time before which no request is sent (set by HTTP 429).
+        self._paused_until = 0.0
+        #: How many 429s this plugin has taken since start.
+        self.rate_limited = 0
 
     # --- identity -------------------------------------------------------------
 
@@ -151,8 +156,12 @@ class TrackerPlugin:
     # --- HTTP ----------------------------------------------------------------
 
     def default_headers(self) -> dict[str, str]:
+        # Some sites tie a session to the browser's User-Agent (IPTorrents does),
+        # so it is overridable per tracker. The default names the version once,
+        # from the package, rather than repeating a literal.
         headers = {
-            "User-Agent": "stallarr/0.1 (+torrent health monitor)",
+            "User-Agent": self.option("user_agent")
+            or f"stallarr/{__version__} (+torrent health monitor)",
             "Accept": "application/json, text/html;q=0.8",
         }
         if self.cookie_header:
@@ -183,23 +192,48 @@ class TrackerPlugin:
     @property
     def http(self) -> httpx.AsyncClient:
         if self._client is None:
+            headers = self.default_headers()
+            # httpx drops a Cookie *header* on every redirect, same origin
+            # included, so the follow-up arrives logged out. A cookie jar scoped
+            # to the site's host survives the redirect (I-02).
+            cookie = headers.pop("Cookie", "")
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(30.0, connect=15.0),
                 follow_redirects=True,
-                headers=self.default_headers(),
+                headers=headers,
             )
+            host = httpx.URL(self.base_url).host if self.base_url else ""
+            for pair in cookie.split(";"):
+                name, sep, value = pair.strip().partition("=")
+                if sep and name and host:
+                    self._client.cookies.set(name, value, domain=host)
         return self._client
 
     async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
         """Rate-limited request. Always use this instead of self.http directly."""
+        wait = self._paused_until - time.monotonic()
+        if wait > 0:
+            raise TrackerError(f"{self.id}: rate limited, paused for another {wait:.0f}s")
+        spacing = float(self.option("rate_limit_seconds", self.rate_limit_seconds))
         async with self._throttle:
             gap = time.monotonic() - self._last_request
-            if gap < self.rate_limit_seconds:
-                await asyncio.sleep(self.rate_limit_seconds - gap)
+            if gap < spacing:
+                await asyncio.sleep(spacing - gap)
             self._last_request = time.monotonic()
         try:
-            return await self.http.request(method, url, **kwargs)
+            resp = await self.http.request(method, url, **kwargs)
+            if resp.status_code == 429:
+                self.rate_limited += 1
+                try:
+                    pause = float(resp.headers.get("retry-after", ""))
+                except ValueError:
+                    pause = 60.0
+                self._paused_until = time.monotonic() + max(pause, 1.0)
+                raise TrackerError(f"{self.id}: HTTP 429, paused for {pause:.0f}s")
+            return resp
+        except TrackerError:
+            raise
         except httpx.HTTPError as exc:
             # `url` is not always a bare path: fetch_torrent_file passes the
             # site's own download link, which on UNIT3D embeds the rsskey. This

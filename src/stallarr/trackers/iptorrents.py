@@ -32,6 +32,7 @@ where people get the separator wrong.
 
 from __future__ import annotations
 
+import html as html_module
 import logging
 import re
 from urllib.parse import urlparse, urlunparse
@@ -237,12 +238,18 @@ class IPTorrents(TrackerPlugin):
         resp = await self.get(self.option("stats_path", "/t"))
         if resp.status_code >= 400 or self._is_logged_out(resp.text):
             return None
-        html = resp.text
+        # Read the visible text, not the markup: a hit-and-run pattern once
+        # returned 42 from a stylesheet link, and a ratio pattern 777. Each
+        # label must be followed *closely* by its number, and a figure that is
+        # not found is shown as nothing rather than guessed.
+        text = _visible_text(resp.text)
         return UserStats(
-            uploaded=_parse_size(re.search(r"Uploaded[^0-9]*([\d.]+\s*[KMGTP]?i?B)", html, re.IGNORECASE)),
-            downloaded=_parse_size(re.search(r"Downloaded[^0-9]*([\d.]+\s*[KMGTP]?i?B)", html, re.IGNORECASE)),
-            ratio=_first_float(re.search(r"Ratio[^0-9]*([\d.]+)", html, re.IGNORECASE)),
-            hit_and_runs=_first_int(re.search(r"H&?R[^0-9]*(\d+)", html, re.IGNORECASE)),
+            uploaded=_parse_size(re.search(r"Uploaded\s*:?\s*([\d.,]+\s*[KMGTP]?i?B)\b", text, re.IGNORECASE)),
+            downloaded=_parse_size(re.search(r"Downloaded\s*:?\s*([\d.,]+\s*[KMGTP]?i?B)\b", text, re.IGNORECASE)),
+            ratio=_first_float(re.search(r"\bRatio\s*:?\s*([\d]+(?:\.\d+)?)\b", text, re.IGNORECASE)),
+            hit_and_runs=_first_int(
+                re.search(r"\b(?:H\s*&\s*R|Hit\s*(?:and|&)\s*Runs?)\s*:?\s*(\d{1,4})\b", text, re.IGNORECASE)
+            ),
         )
 
 
@@ -270,6 +277,13 @@ class IPTorrents(TrackerPlugin):
             # it would settle every open obligation and credit them as averted.
             raise TrackerError(f"{self.id}: seeding page not recognised; not treating this as 'nothing owed'")
         return rows
+
+
+def _visible_text(markup: str) -> str:
+    """The page's visible text: scripts, styles and tags removed, spaces folded."""
+    markup = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", markup)
+    markup = re.sub(r"(?s)<[^>]*>", " ", markup)
+    return re.sub(r"\s+", " ", html_module.unescape(markup))
 
 
 #: Positive markers. UNVERIFIED against live pages (none can be fetched without

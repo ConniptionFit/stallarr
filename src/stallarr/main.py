@@ -11,6 +11,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import __version__
 from . import config as config_module
 from .logging_setup import setup as setup_logging
 from .service import StallarrService
@@ -42,7 +43,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="stallarr",
         description="Torrent health monitor and auto-recovery",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
         # Served by hand below instead. FastAPI mounts its built-in docs outside
         # the router, so `docs_url=` here would leave the schema and the "try it
