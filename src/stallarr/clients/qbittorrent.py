@@ -246,6 +246,7 @@ class QbittorrentClient:
             max_ratio=_num(raw.get("max_ratio"), -1.0),
             max_seeding_time=int(_num(raw.get("max_seeding_time"), -1)),
             max_inactive_seeding_time=int(_num(raw.get("max_inactive_seeding_time"), -1)),
+            reannounce_in=int(_num(raw.get("reannounce"), -1)),
             share_limit_action=raw.get("share_limit_action", "") or "",
             share_limits_mode=raw.get("share_limits_mode", "") or "",
             category=raw.get("category", "") or "",

@@ -112,6 +112,8 @@ class StallarrService:
         #: from data already fetched, so it costs no extra client or tracker call.
         self.library: dict[str, Any] = library_stats([])
         self.scanning = False
+        #: "connected", "firewalled", "disconnected" or None (unknown), read each scan.
+        self.connection: str | None = None
         #: The ratio builder. Owns its own loop; see discovery/__init__.py.
         self.discovery = Discovery(self)
 
@@ -389,6 +391,19 @@ class StallarrService:
             log.error("could not list torrents: %s", exc)
             return summary
 
+        previous_connection = self.connection
+        try:
+            self.connection = await self.client.connection_status()
+        except ClientError as exc:
+            log.debug("could not read connection status: %s", exc)
+            self.connection = None
+        offline = self.connection == "disconnected"
+        if offline:
+            log.warning("qBittorrent reports no network connection; repairs are held this scan")
+            await self._notify(self.notifier.client_offline)
+        elif previous_connection == "disconnected":
+            await self._notify(self.notifier.client_online)
+
         ignored = await db.ignored_hashes()
         summary.total = len(torrents)
         self.library = library_stats(torrents, self.router)
@@ -535,7 +550,9 @@ class StallarrService:
         # Repair worst-first so a burst of problems fixes the critical ones even
         # if the client starts rate-limiting us partway through.
         diagnoses.sort(key=lambda d: d.severity, reverse=True)
-        for diagnosis in diagnoses:
+        # With no network connection (a dropped VPN or port forward) most of the
+        # library looks stalled at once, and every step would be wasted on it.
+        for diagnosis in [] if offline else diagnoses:
             result = await self._handle(diagnosis, summary)
             await self._notify(self.notifier.alert, diagnosis, result)
 
@@ -1061,6 +1078,7 @@ class StallarrService:
             "scan_interval_minutes": self.cfg.scan_interval_minutes,
             # Set when config.json could not be parsed and was left untouched.
             "config_error": config_module.LOAD_ERROR,
+            "connection": self.connection,
             "recovery": {
                 "enabled": self.cfg.recovery.enabled,
                 "dry_run": self.cfg.recovery.dry_run,

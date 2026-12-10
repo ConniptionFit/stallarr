@@ -92,6 +92,12 @@ def _check_trackers(torrent: Torrent, plugin: TrackerPlugin | None, findings: li
     }
     for entry in real:
         verdict = verdicts[id(entry)]
+        # A stopped torrent is not announcing, so whatever its tracker rows say
+        # is the last answer from before it stopped. Only "this torrent is gone"
+        # still means something; the rest would send repairs at a torrent the
+        # user, or a share limit, stopped on purpose.
+        if torrent.is_paused and verdict != "unregistered":
+            continue
         if verdict not in ("unregistered", "auth", "account", "client_banned", "moderation"):
             continue
         # One dead tracker on a multi-tracker torrent is not grounds to condemn
@@ -115,7 +121,7 @@ def _check_trackers(torrent: Torrent, plugin: TrackerPlugin | None, findings: li
 
     # Only call the tracker down when *every* real tracker is failing; a torrent
     # with one dead backup tracker is still perfectly healthy.
-    if counted and all(not entry.working for entry in counted):
+    if counted and not torrent.is_paused and all(not entry.working for entry in counted):
         detail = next((e.message for e in counted if e.message), "no working tracker")
         findings.append(
             Finding(Ailment.TRACKER_DOWN, f"all {len(counted)} tracker(s) failing: {detail}")

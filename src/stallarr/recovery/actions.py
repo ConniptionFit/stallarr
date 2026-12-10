@@ -35,29 +35,43 @@ async def refresh_announce(
     if plugin is None or not plugin.can(Capability.ANNOUNCE_URL):
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, "tracker cannot supply announce URLs")
 
-    current_entry = next(
-        (e for e in torrent.real_trackers if plugin.matches_host(e.host)),
-        torrent.primary_tracker,
-    )
-    current_url = current_entry.url if current_entry else None
+    # Every entry for this site, not just the first: a torrent that lists
+    # several of its announce URLs would otherwise keep the stale ones. An entry
+    # for a *different* site is never touched; with no match we add a tracker.
+    entries = [e for e in torrent.real_trackers if plugin.matches_host(e.host)]
+    present = {e.url for e in entries}
+    changes: list[str] = []
 
     try:
-        fresh = await plugin.announce_url(torrent.infohash, current_url)
+        if not entries:
+            fresh = await plugin.announce_url(torrent.infohash, None)
+            if not fresh:
+                return ActionResult(
+                    ActionKind.REFRESH_ANNOUNCE, False, "announce URL already correct"
+                )
+            await client.add_tracker(torrent.infohash, fresh)
+            changes.append(f"added announce URL {_redact(fresh)}")
+        for entry in entries:
+            fresh = await plugin.announce_url(torrent.infohash, entry.url)
+            if not fresh or fresh == entry.url:
+                continue
+            if fresh in present:
+                # The right URL is already listed; renaming onto it would be
+                # refused, and the stale entry is the redundant one.
+                await client.remove_trackers(torrent.infohash, [entry.url])
+                changes.append(f"removed stale announce URL {_redact(entry.url)}")
+            else:
+                await client.replace_tracker(torrent.infohash, entry.url, fresh)
+                present.add(fresh)
+                changes.append(f"rewrote announce URL to {_redact(fresh)}")
     except TrackerError as exc:
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, str(exc))
 
-    if not fresh:
+    if not changes:
         return ActionResult(ActionKind.REFRESH_ANNOUNCE, False, "announce URL already correct")
 
-    if current_url:
-        await client.replace_tracker(torrent.infohash, current_url, fresh)
-        message = f"rewrote announce URL to {_redact(fresh)}"
-    else:
-        await client.add_tracker(torrent.infohash, fresh)
-        message = f"added announce URL {_redact(fresh)}"
-
     await client.reannounce(torrent.infohash)
-    return ActionResult(ActionKind.REFRESH_ANNOUNCE, True, message)
+    return ActionResult(ActionKind.REFRESH_ANNOUNCE, True, "; ".join(changes))
 
 
 async def recheck(client: TorrentClient, torrent: Torrent, **_) -> ActionResult:

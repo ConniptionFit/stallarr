@@ -83,6 +83,8 @@ class Unit3dPlugin(TrackerPlugin):
     #: the arr apps on the same account, so one every 2 s used the whole budget.
     #: Override per tracker with `options.rate_limit_seconds`.
     rate_limit_seconds = 6.0
+    # AnnounceController::checkMinInterval refuses an announce inside 30 minutes.
+    min_reannounce_seconds = 1800.0
 
     #: UNIT3D's account endpoint. Stock across deployments; override per site
     #: with `"options": {"user_stats_path": "..."}` if one has moved it.

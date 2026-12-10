@@ -135,6 +135,32 @@ class Notifier:
         )
         await self._send(title, _digest_fields(by_tracker), Severity.CRITICAL)
 
+    async def client_offline(self) -> None:
+        """One alert when the client loses its network connection.
+
+        Deduped like any other alert, so a connection that stays down is one
+        message per dedupe window, not one per scan.
+        """
+        if not self.enabled or int(Severity.CRITICAL) < self.cfg.min_severity:
+            return
+        if not await db.should_notify("client:disconnected", self.cfg.dedupe_hours * 3600):
+            return
+        await self._send(
+            "🔴 qBittorrent has no network connection",
+            {"Action": "Repairs are paused until it reconnects. Check the VPN or port forward."},
+            Severity.CRITICAL,
+        )
+
+    async def client_online(self) -> None:
+        """Resolves `client_offline`, so it ignores `min_severity` like seeding_cleared."""
+        if not self.enabled:
+            return
+        await self._send(
+            "✅ qBittorrent is connected again",
+            {"Action": "Repairs have resumed."},
+            Severity.OK,
+        )
+
     async def seeding_cleared(self) -> None:
         """Say so when the last obligation clears.
 

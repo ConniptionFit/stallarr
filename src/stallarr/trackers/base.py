@@ -162,6 +162,12 @@ class TrackerPlugin:
     capabilities: frozenset[Capability] = frozenset()
     #: Minimum seconds between HTTP requests — private trackers ban hammering.
     rate_limit_seconds: float = 2.0
+    #: Shortest gap the site accepts between two announces of one torrent, and
+    #: how often the client announces on its own. A forced announce inside the
+    #: gap is refused and shows as a failing tracker that stallarr caused.
+    #: 0 disables the check.
+    min_reannounce_seconds: float = 0.0
+    announce_interval_seconds: float = 1800.0
     #: Which credential fields this plugin actually reads. The settings form is
     #: built from this, so a UNIT3D site stops showing cookie boxes it will
     #: never look at — and a new plugin gets the right form with no frontend

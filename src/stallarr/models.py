@@ -120,6 +120,10 @@ class Torrent:
     #: then "unknown", not "no trackers": a sick torrent must not diagnose as
     #: healthy (and be counted as recovered) because one request failed.
     trackers_known: bool = True
+    #: Seconds until the client's next announce (qBittorrent 5.0+); -1 when the
+    #: client does not say. Lets a forced announce be skipped when the last one
+    #: was too recent for the site to accept another.
+    reannounce_in: int = -1
 
     @property
     def is_complete(self) -> bool:

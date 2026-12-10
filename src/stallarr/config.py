@@ -111,7 +111,7 @@ class RecoveryConfig(BaseModel):
     cooldown_minutes: dict[str, int] = Field(
         default_factory=lambda: {
             "resume": 10,
-            "reannounce": 15,
+            "reannounce": 30,
             "refresh_announce": 120,
             "recheck": 360,
             "toggle": 60,

@@ -243,6 +243,16 @@ async function refreshOnce() {
       ? `Settings file not loaded: ${status.config_error}. Fix or restore the file (a config.json.bak may exist) and restart. Nothing will be saved until then.`
       : '';
 
+    const connBanner = $('#connection-banner');
+    const conn = status.connection;
+    connBanner.hidden = !(conn === 'disconnected' || conn === 'firewalled');
+    connBanner.textContent = conn === 'disconnected'
+      ? 'qBittorrent reports no network connection (VPN or port forward down?). Repairs are paused until it reconnects.'
+      : conn === 'firewalled'
+        ? 'qBittorrent reports it is firewalled: it can download but cannot accept incoming connections, so seeding will be slow.'
+        : '';
+    connBanner.classList.toggle('danger-card', conn === 'disconnected');
+
     // Rebuilding the dashboard's tables while another tab is showing is pure
     // DOM churn: clicking back to it calls refresh() first anyway.
     if (state.activeTab === 'dashboard') {

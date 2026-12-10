@@ -213,6 +213,9 @@ class FakeClient:
     async def list_torrents(self):
         return self._torrents
 
+    async def connection_status(self):
+        return "connected"
+
     async def free_space(self):
         return None
 

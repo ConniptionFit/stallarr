@@ -22,7 +22,7 @@ from stallarr.models import (
     TorrentState,
     TrackerEntry,
 )
-from stallarr.recovery.actions import blocking_limits, lift_share_limits
+from stallarr.recovery.actions import blocking_limits, lift_share_limits, refresh_announce
 from stallarr.recovery.engine import RecoveryEngine
 from stallarr.service import _apply_seeding_requirement
 from stallarr.trackers import TrackerRouter
@@ -262,3 +262,137 @@ async def test_an_account_alert_is_sent_once_per_tracker(monkeypatch):
         await notifier.alert(diagnosis, None)
 
     assert len(sent) == 1
+
+
+# --- E-12: refresh_announce rewrites every matching entry --------------------
+
+
+
+class _Client(FakeClient):
+    async def remove_trackers(self, infohash, urls):
+        await self._record("remove_trackers", infohash, tuple(urls))
+
+
+def _unit3d(passkey="NEW"):
+    return Unit3D(
+        TrackerConfig(id="x", url="https://x.example", passkey=passkey, extra_hosts=["x.example"])
+    )
+
+
+async def test_every_stale_entry_for_the_site_is_rewritten():
+    client = _Client()
+    torrent = make_torrent(
+        trackers=[
+            TrackerEntry(url="https://x.example/announce/OLD1", status=4),
+            TrackerEntry(url="https://x.example/announce/OLD2", status=4),
+        ]
+    )
+
+    result = await refresh_announce(client, torrent, plugin=_unit3d())
+
+    assert result.ok
+    replaced = [c for c in client.calls if c[0] == "replace_tracker"]
+    removed = [c for c in client.calls if c[0] == "remove_trackers"]
+    assert len(replaced) == 1, "the first stale entry becomes the right URL"
+    assert replaced[0][3] == "https://x.example/announce/NEW"
+    assert len(removed) == 1, "the second would collide, so the redundant entry is removed"
+
+
+async def test_an_unrelated_trackers_url_is_never_overwritten():
+    client = _Client()
+    torrent = make_torrent(
+        trackers=[TrackerEntry(url="https://other.example/announce/zzz", status=2)]
+    )
+
+    await refresh_announce(client, torrent, plugin=_unit3d())
+
+    assert all(c[0] != "replace_tracker" for c in client.calls)
+    assert any(c[0] == "add_tracker" for c in client.calls)
+
+
+# --- E-13: reannounce timing -------------------------------------------------
+
+
+async def test_a_reannounce_inside_the_sites_window_waits_instead_of_escalating():
+    eng = RecoveryEngine(_Client(), TrackerRouter({}), RecoveryConfig(cooldown_minutes={}))
+    torrent = make_torrent(reannounce_in=1500)  # announced 5 minutes ago
+
+    step = eng._next_step(Ailment.TRACKER_DOWN, {}, _unit3d(), torrent)
+
+    assert step is None
+
+
+async def test_a_reannounce_is_allowed_when_the_window_has_passed_or_is_unknown():
+    eng = RecoveryEngine(_Client(), TrackerRouter({}), RecoveryConfig(cooldown_minutes={}))
+
+    due = make_torrent(reannounce_in=0)
+    unknown = make_torrent(reannounce_in=-1)
+
+    assert eng._next_step(Ailment.TRACKER_DOWN, {}, _unit3d(), due) is ActionKind.REANNOUNCE
+    assert eng._next_step(Ailment.TRACKER_DOWN, {}, _unit3d(), unknown) is ActionKind.REANNOUNCE
+
+
+def test_the_client_parses_seconds_to_the_next_announce():
+    raw = {"hash": "a" * 40, "name": "x", "state": "uploading", "reannounce": 840}
+
+    assert QbittorrentClient._parse(raw).reannounce_in == 840
+
+
+def test_the_default_reannounce_cooldown_is_thirty_minutes():
+    assert RecoveryConfig().cooldown_minutes["reannounce"] == 30
+
+
+# --- E-14: a dry run says it once --------------------------------------------
+
+
+async def test_a_dry_run_logs_one_preview_per_cooldown():
+    eng = RecoveryEngine(_Client(), TrackerRouter({}), RecoveryConfig(dry_run=True))
+    torrent = make_torrent(
+        infohash=uuid.uuid4().hex[:40], state=TorrentState.PAUSED, raw_state="stoppedUP"
+    )
+    diagnosis = Diagnosis(
+        torrent=torrent, findings=[Finding(Ailment.UNEXPECTEDLY_PAUSED, "x")], tracker_id=None
+    )
+
+    for _ in range(3):
+        await eng.repair(diagnosis)
+
+    rows = await db.get_history(50, infohash=torrent.infohash)
+    assert len(rows) == 1
+
+
+# --- E-17: a stopped torrent's tracker rows are stale ------------------------
+
+
+def test_a_stopped_torrent_with_failing_trackers_is_not_tracker_down():
+    from stallarr.config import RuleConfig
+
+    torrent = make_torrent(
+        state=TorrentState.PAUSED,
+        raw_state="stoppedUP",
+        trackers=[TrackerEntry(url="https://x.example/announce/k", status=4, message="timeout")],
+    )
+
+    diagnosis = diagnose_local(torrent, RuleConfig(), _plugin())
+
+    assert Ailment.TRACKER_DOWN not in diagnosis.ailments
+
+
+def test_a_stopped_torrent_the_site_deleted_is_still_unregistered():
+    from stallarr.config import RuleConfig
+
+    torrent = make_torrent(
+        state=TorrentState.PAUSED,
+        raw_state="stoppedUP",
+        trackers=[
+            TrackerEntry(
+                url="https://x.example/announce/k",
+                status=4,
+                message="Torrent not registered with this tracker.",
+            )
+        ],
+    )
+
+    diagnosis = diagnose_local(torrent, RuleConfig(), _plugin())
+
+    assert Ailment.UNREGISTERED in diagnosis.ailments

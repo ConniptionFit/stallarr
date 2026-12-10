@@ -46,11 +46,26 @@ def _applicable(step: ActionKind, torrent: Torrent) -> bool:
     return True
 
 
+def _announced_too_recently(torrent: Torrent, plugin: TrackerPlugin) -> bool:
+    """True when the site would refuse a forced announce right now.
+
+    The client reports seconds until its *next* announce, so the age of the last
+    one is the announce interval minus that. Unknown (an older client) allows
+    the step, as before.
+    """
+    minimum = float(plugin.option("min_reannounce_seconds", plugin.min_reannounce_seconds))
+    if minimum <= 0 or torrent.reannounce_in < 0:
+        return False
+    interval = float(plugin.option("announce_interval_seconds", plugin.announce_interval_seconds))
+    return (interval - torrent.reannounce_in) < minimum
+
+
 class RecoveryEngine:
     def __init__(self, client: TorrentClient, router: TrackerRouter, cfg: RecoveryConfig) -> None:
         self.client = client
         self.router = router
         self.cfg = cfg
+        self._previewed: dict[tuple[str, str, str], float] = {}
 
     async def repair(self, diagnosis: Diagnosis) -> ActionResult | None:
         """Run at most one recovery step. Returns None when nothing was due."""
@@ -70,7 +85,15 @@ class RecoveryEngine:
 
         if self.cfg.dry_run:
             result = ActionResult(step, True, f"would run {step}", dry_run=True)
-            await self._log(diagnosis, result)
+            # A preview never advances the ladder, so the same row would repeat
+            # on every scan. Say it once per torrent, ailment and step, and
+            # again only after that step's cooldown.
+            key = (torrent.infohash, str(finding.ailment), str(step))
+            now = time.time()
+            cooldown = self.cfg.cooldown_minutes.get(step, 30) * 60
+            if now - self._previewed.get(key, 0.0) >= cooldown:
+                self._previewed[key] = now
+                await self._log(diagnosis, result)
             return result
 
         await db.record_attempt(torrent.infohash, finding.ailment, step)
@@ -111,6 +134,16 @@ class RecoveryEngine:
                 continue
             if torrent is not None and not _applicable(step, torrent):
                 continue
+
+            # Waiting, not escalating: the announce this step would force is
+            # refused by the site, and the next rung would only burn attempts.
+            if (
+                step is ActionKind.REANNOUNCE
+                and torrent is not None
+                and plugin is not None
+                and _announced_too_recently(torrent, plugin)
+            ):
+                return None
 
             record = attempts.get(step, {"count": 0, "last_at": 0})
             if record["count"] >= self.cfg.max_attempts_per_step:
