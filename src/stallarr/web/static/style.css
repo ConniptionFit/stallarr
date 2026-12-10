@@ -310,8 +310,9 @@ td .pill { max-width: 16rem; }
 .plugin-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .plugin-head strong { font-size: 14px; }
 .plugin-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
-.field { display: grid; gap: 5px; }
-.field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+/* A field's name reads as a sentence, above its control and any help text. */
+.field { display: grid; gap: 5px; align-content: start; }
+.field > label { font-size: 13px; font-weight: 600; color: var(--text); }
 .caps { display: flex; gap: 5px; flex-wrap: wrap; min-width: 0; flex: 1 1 260px; }
 .plugin-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 
@@ -330,13 +331,83 @@ td .pill { max-width: 16rem; }
 #tracker-picker { width: auto; min-width: 230px; }
 
 /* --- settings ---------------------------------------------------------- */
-.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-.settings-group { grid-column: 1 / -1; margin-top: 6px; }
-.settings-group h3 {
-  margin: 0 0 4px; font-size: 12px; text-transform: uppercase;
-  letter-spacing: .8px; color: var(--accent);
+/* Sections down the side, one shown at a time; each field is a row with its
+   name and help on the left and the control on the right. */
+.settings-card { padding: 0; overflow: visible; }
+.settings-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); }
+.settings-nav {
+  display: flex; flex-direction: column; gap: 2px; padding: 16px 10px;
+  border-right: 1px solid var(--line);
 }
-.settings-group p { margin: 0; }
+.settings-nav-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  text-align: left; background: transparent; border: 1px solid transparent;
+  border-radius: 9px; padding: 8px 11px; color: var(--muted); font-weight: 500;
+}
+.settings-nav-item:hover { background: var(--surface-2); color: var(--text); }
+.settings-nav-item[aria-current="true"] { background: var(--accent-bg); border-color: var(--accent-border); color: var(--text); }
+.settings-nav-item.danger { color: var(--text-crit); margin-top: 8px; }
+.settings-nav-item.danger[aria-current="true"] { background: var(--crit-bg); border-color: var(--crit-border); }
+.dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; }
+
+.settings-body { padding: 20px 24px 8px; min-width: 0; }
+.settings-section h3 { margin: 0 0 4px; font-size: 17px; }
+.settings-section.danger h3 { color: var(--text-crit); }
+.settings-intro { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.5; max-width: 70ch; }
+.settings-section.danger .settings-intro {
+  color: var(--text); background: var(--crit-bg); border: 1px solid var(--crit-border);
+  border-radius: 10px; padding: 10px 13px;
+}
+.setting-rows { display: grid; }
+.setting-row {
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 320px); gap: 8px 24px;
+  align-items: center; padding: 13px 0; border-top: 1px solid var(--line);
+}
+.setting-row:first-child { border-top: 0; }
+.setting-text { display: grid; gap: 3px; min-width: 0; }
+.setting-help { font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.setting-help.lock { color: var(--text-warn); }
+.setting-help code { background: var(--surface-3); padding: 1px 5px; border-radius: 5px; font-size: 11px; }
+.setting-control { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.setting-control > input, .setting-control > select { flex: 1 1 160px; min-width: 0; }
+.setting-row.is-number .setting-control > input { flex: 0 0 110px; }
+.setting-row.is-switch .setting-control { justify-content: flex-end; }
+.setting-unit { color: var(--muted); font-size: 12.5px; }
+.switch { display: inline-flex; align-items: center; cursor: pointer; }
+.switch input { width: 18px; height: 18px; margin: 0; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.settings-section-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px 0 6px; border-top: 1px solid var(--line); }
+
+/* Prowlarr's form on the Trackers page still uses a plain grid. */
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+
+/* Stays in view while you scroll a long section, so Save is never far away. */
+.settings-bar {
+  position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 24px; border-top: 1px solid var(--line); background: var(--panel);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.settings-bar .spacer { flex: 1; }
+.settings-bar.dirty { border-top-color: var(--warn-border); }
+.settings-bar.dirty #settings-dirty { color: var(--text-warn); font-weight: 600; }
+
+@media (max-width: 760px) {
+  .settings-layout { grid-template-columns: 1fr; }
+  .settings-nav {
+    flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line);
+    padding: 10px;
+  }
+  .settings-nav-item { white-space: nowrap; }
+  .settings-nav-item.danger { margin-top: 0; }
+  .settings-body { padding: 16px; }
+  .setting-row { grid-template-columns: 1fr; }
+  .setting-row.is-switch { grid-template-columns: minmax(0, 1fr) auto; }
+  .settings-bar { padding: 10px 16px; }
+}
+@media (max-width: 640px) {
+  /* Clear the fixed bottom nav bar. */
+  .settings-bar { bottom: calc(61px + env(safe-area-inset-bottom)); }
+}
 
 /* --- logs -------------------------------------------------------------- */
 #log-console {
