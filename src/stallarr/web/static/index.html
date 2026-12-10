@@ -9,6 +9,8 @@
 </head>
 <body>
 
+<div id="boot-status" class="glass card" role="status" hidden></div>
+
 <div id="login" class="login-shell hidden">
   <div class="glass login-card">
     <h1>stallarr</h1>
@@ -47,16 +49,17 @@
     </div>
   </header>
 
+  <div id="conn-chip" class="glass card danger-card" role="status" hidden></div>
   <nav class="tabs">
-    <button class="tab active" data-tab="dashboard">Dashboard</button>
-    <button class="tab" data-tab="torrents">Torrents</button>
-    <button class="tab" data-tab="history">History</button>
-    <button class="tab" data-tab="deletions">Deleted</button>
-    <button class="tab" data-tab="trackers">Trackers</button>
-    <button class="tab" data-tab="seeding">Seeding</button>
-    <button class="tab" data-tab="discover">Discover</button>
-    <button class="tab" data-tab="settings">Settings</button>
-    <button class="tab" data-tab="logs">Logs</button>
+    <button class="tab active" data-tab="dashboard" aria-selected="true">Dashboard</button>
+    <button class="tab" data-tab="torrents" aria-selected="false" tabindex="-1">Torrents</button>
+    <button class="tab" data-tab="history" aria-selected="false" tabindex="-1">History</button>
+    <button class="tab" data-tab="deletions" aria-selected="false" tabindex="-1">Deleted</button>
+    <button class="tab" data-tab="trackers" aria-selected="false" tabindex="-1">Trackers</button>
+    <button class="tab" data-tab="seeding" aria-selected="false" tabindex="-1">Seeding</button>
+    <button class="tab" data-tab="discover" aria-selected="false" tabindex="-1">Discover</button>
+    <button class="tab" data-tab="settings" aria-selected="false" tabindex="-1">Settings</button>
+    <button class="tab" data-tab="logs" aria-selected="false" tabindex="-1">Logs</button>
   </nav>
 
   <div class="glass card danger-card" id="config-error-banner" role="alert" hidden></div>
@@ -527,7 +530,7 @@
     </div>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </div>
 
 <script src="/static/app.js"></script>

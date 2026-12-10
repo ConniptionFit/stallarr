@@ -371,3 +371,17 @@ td.name a:hover { border-bottom-color: currentColor; }
 }
 
 button.small { padding: 2px 8px; font-size: 0.8rem; margin-left: 8px; }
+
+/* Keyboard focus is always visible (X-09, T-04). */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible, select:focus-visible { outline-offset: 0; }
+
+/* In-page confirmation dialog (X-07). */
+.modal-overlay {
+  position: fixed; inset: 0; z-index: 1000; display: flex;
+  align-items: center; justify-content: center; padding: 16px;
+  background: rgba(0, 0, 0, 0.6);
+}
+.modal { max-width: 460px; width: 100%; padding: 20px; border-radius: 14px; background: #121826; }
+.modal-msg { white-space: pre-line; margin: 0 0 16px; line-height: 1.5; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
