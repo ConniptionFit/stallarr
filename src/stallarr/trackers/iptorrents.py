@@ -165,14 +165,22 @@ class IPTorrents(TrackerPlugin):
             raise TrackerError(f"{self.id}: session cookie expired")
         return resp.text
 
-    async def torrent_info(self, infohash: str) -> TrackerTorrentInfo | None:
+    async def torrent_info(
+        self, infohash: str, *, torrent=None
+    ) -> TrackerTorrentInfo | None:
         html = await self._search(infohash)
         if html is None:
             return None
 
         match = _TORRENT_ID.search(html) or _DETAILS_ID.search(html)
         if not match:
-            # IPT's search does index infohashes, so no hit means it's gone.
+            # IPT's search does index infohashes, so a real results page with
+            # no hit means it is gone. A page that is not recognisably the
+            # results page (challenge, maintenance notice, layout change) says
+            # nothing: judging it by what it lacks is how a whole library
+            # would be condemned.
+            if not self._looks_like(html, "search_marker", _SEARCH_PAGE):
+                raise TrackerError(f"{self.id}: search page not recognised; not treating this as gone")
             return TrackerTorrentInfo(infohash=infohash, exists=False)
 
         torrent_id = match.group(1)
@@ -184,8 +192,19 @@ class IPTorrents(TrackerPlugin):
             leechers=_first_int(re.search(r'class="t_leechers"[^>]*>(\d+)', html)),
         )
 
-    async def fetch_torrent_file(self, infohash: str) -> bytes | None:
-        info = await self.torrent_info(infohash)
+    def _looks_like(self, html: str, option: str, default: re.Pattern) -> bool:
+        """Whether the page carries the marker that proves it is the expected one.
+
+        Override the pattern with `options.<option>` if the site's markup differs.
+        """
+        custom = self.option(option)
+        pattern = re.compile(custom) if isinstance(custom, str) and custom else default
+        return bool(pattern.search(html))
+
+    async def fetch_torrent_file(
+        self, infohash: str, *, torrent=None
+    ) -> bytes | None:
+        info = await self.torrent_info(infohash, torrent=torrent)
         if info is None or not info.exists or not info.torrent_id:
             return None
         return await self.fetch_torrent_file_by_id(info.torrent_id)
@@ -245,8 +264,19 @@ class IPTorrents(TrackerPlugin):
             raise TrackerError(f"{self.id}: seeding list returned HTTP {resp.status_code}")
         if self._is_logged_out(resp.text):
             raise TrackerError(f"{self.id}: session cookie expired")
-        return _parse_seeding_required(resp.text)
+        rows = _parse_seeding_required(resp.text)
+        if not rows and not self._looks_like(resp.text, "seeding_marker", _SEEDING_PAGE):
+            # "No rows" only means "nothing owed" on the real page. Anywhere else
+            # it would settle every open obligation and credit them as averted.
+            raise TrackerError(f"{self.id}: seeding page not recognised; not treating this as 'nothing owed'")
+        return rows
 
+
+#: Positive markers. UNVERIFIED against live pages (none can be fetched without
+#: an account): the search box every results page carries, and the page's own
+#: name. Override with `options.search_marker` / `options.seeding_marker`.
+_SEARCH_PAGE = re.compile(r"""(?i)<input[^>]+name=["']q["']""")
+_SEEDING_PAGE = re.compile(r"(?i)seeding[_ ]required")
 
 #: `<tr id="line2082626">` … up to the next row id or the end of the document.
 _SEED_ROW = re.compile(r'(?s)<tr id="line(\d+)">(.*?)(?=<tr id="line\d+">|\Z)')

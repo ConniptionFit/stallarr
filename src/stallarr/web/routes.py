@@ -602,6 +602,7 @@ _SECRET_FIELDS = (
     "password",
     "api_key",
     "passkey",
+    "rsskey",
     "cookie",
     # Covers session_secret and oidc_client_secret alike. Deliberately the bare
     # word: the specific-name version of this list is what let ntfy_token

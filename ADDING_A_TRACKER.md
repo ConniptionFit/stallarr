@@ -63,8 +63,8 @@ mismatch is a settings change rather than a code change:
   "options": {
     "announce_template": "https://tracker.mysite.org/announce/{passkey}",
     "filter_path": "/api/torrents/filter",
-    "info_hash_param": "info_hash",
-    "download_template": "{base}/torrent/download/{id}.{passkey}",
+    "show_path": "/api/torrents/{id}",
+    "download_template": "{base}/torrent/download/{id}.{rsskey}",
     "user_stats_path": "/api/user"
   }
 }
@@ -96,7 +96,7 @@ class MySite(TrackerPlugin):
     async def announce_url(self, infohash, current=None):
         ...
 
-    async def torrent_info(self, infohash):
+    async def torrent_info(self, infohash, *, torrent=None):
         ...
 ```
 
@@ -117,10 +117,21 @@ stallarr report a fix it didn't make. Prefer rewriting `current` over building
 from scratch — sites rotate announce domains, and the domain already on the
 torrent is the known-good one.
 
-**`torrent_info(...).exists = False` is a terminal verdict.** It marks the
-torrent unregistered and stops all retries. Only return it when the site
-genuinely said "no such torrent" — never on a timeout, a 500, or a logged-out
-session. Raise `TrackerError` for those instead; the scan handles it and moves on.
+**`torrent_info(...).exists = False` is a terminal verdict, and the only thing a
+deletion rests on.** It marks the torrent unregistered and stops all retries.
+Return it only when the site was asked about *its own id for that torrent* and
+said "no such torrent" (an explicit 404). An empty search result is not that:
+searches are fuzzy, and a site that ignores a query parameter it does not know
+returns its default listing. Return `exists=None` when you could not tell (the
+record's size or name does not match, the id is unknown), and raise
+`TrackerError` for a timeout, a 500, a logged-out session or an unexpected page.
+The scan treats `None` and an error alike: no answer, nothing changes, nothing is
+stamped as checked. UNIT3D has no info_hash filter; stock sites write
+`<site>/torrents/<id>` into each .torrent's comment, which is where the id comes
+from (`torrent.comment`).
+
+**Two keys, two jobs.** On UNIT3D the *passkey* is in announce URLs and the
+*rsskey* is in download links. They are separate secrets and separate fields.
 
 **Override `classify_message` for site-specific error wording.** The shared
 marker lists in `base.py` cover common phrasing; add yours if it says something

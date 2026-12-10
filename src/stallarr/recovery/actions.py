@@ -133,7 +133,7 @@ async def replace_torrent(
         return ActionResult(ActionKind.REPLACE_TORRENT, False, "tracker cannot supply .torrent files")
 
     try:
-        data = await plugin.fetch_torrent_file(torrent.infohash)
+        data = await plugin.fetch_torrent_file(torrent.infohash, torrent=torrent)
     except TrackerError as exc:
         return ActionResult(ActionKind.REPLACE_TORRENT, False, str(exc))
     if not data:

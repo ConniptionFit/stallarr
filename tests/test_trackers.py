@@ -378,4 +378,25 @@ def test_iptorrents_declares_no_api_token_field():
     """The settings form is built from this; IPT has no API token to offer."""
     assert "api_key" not in IPTorrents.credential_fields
     assert "cookie_uid" in IPTorrents.credential_fields
-    assert Unit3dPlugin.credential_fields == ("api_key", "passkey")
+    assert Unit3dPlugin.credential_fields == ("api_key", "passkey", "rsskey")
+
+
+async def test_health_fails_when_the_site_bounces_to_a_login_page():
+    """B-01: a status under 400 after redirects proves nothing."""
+    import httpx
+
+    from stallarr.config import TrackerConfig
+    from stallarr.trackers.base import TrackerPlugin
+
+    def handler(request):
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/login"})
+        return httpx.Response(200, text="please sign in")
+
+    plugin = TrackerPlugin(TrackerConfig(enabled=True, url="https://site.example"))
+    plugin.rate_limit_seconds = 0
+    plugin._client = httpx.AsyncClient(
+        base_url="https://site.example", transport=httpx.MockTransport(handler), follow_redirects=True
+    )
+    health = await plugin.health()
+    assert not health.ok and "login" in health.detail

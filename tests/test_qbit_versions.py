@@ -186,7 +186,7 @@ async def _replace(version, *, removal_lag=0, fail_add=False, limits=None):
         def can(self, cap):
             return cap is Capability.TORRENT_FILE
 
-        async def fetch_torrent_file(self, _h):
+        async def fetch_torrent_file(self, _h, **_kw):
             return data
 
     torrent = await client.get_torrent(infohash)

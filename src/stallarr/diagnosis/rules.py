@@ -87,7 +87,7 @@ def _check_trackers(torrent: Torrent, plugin: TrackerPlugin | None, findings: li
     for entry in real:
         verdict = plugin.classify_message(entry.message) if plugin else _default_classify(entry.message)
         if verdict == "unregistered":
-            findings.append(Finding(Ailment.UNREGISTERED, f"{entry.host}: {entry.message}"))
+            findings.append(Finding(Ailment.UNREGISTERED, f"{entry.host}: {entry.message}", source="announce"))
             return
         if verdict == "auth":
             findings.append(Finding(Ailment.TRACKER_AUTH, f"{entry.host}: {entry.message}"))
@@ -226,32 +226,39 @@ def _check_stalls(torrent: Torrent, rules: RuleConfig, now: float, findings: lis
         )
 
 
-async def enrich(diagnosis: Diagnosis, plugin: TrackerPlugin | None, rules: RuleConfig) -> bool:
+async def enrich(
+    diagnosis: Diagnosis, plugin: TrackerPlugin | None, rules: RuleConfig
+) -> bool | None:
     """Confirm or refine a suspicious diagnosis using the tracker plugin.
 
     Mutates `diagnosis` in place. Never raises: a tracker being unreachable is
     itself useful information, not a reason to abort the scan.
 
-    Returns whether the tracker actually answered. The caller uses that to
-    decide it has a fresh verdict on this torrent — a timeout or a missing
-    capability must not be mistaken for one, or a torrent would be marked
-    checked without ever having been looked up.
+    Returns what the tracker said about the torrent:
+
+    * `True`  - the site has it.
+    * `False` - the site said it is gone (an explicit answer, see
+      `TrackerPlugin.torrent_info`).
+    * `None`  - no answer: a timeout, an unsupported plugin, or a lookup that
+      could not tell. Findings are left exactly as they were and the caller must
+      not stamp the torrent as checked, or a failure would push it to the back
+      of the recheck queue.
     """
     from ..trackers.base import Capability
 
     if plugin is None or not plugin.can(Capability.TORRENT_INFO):
-        return False
+        return None
 
     torrent = diagnosis.torrent
     try:
-        info = await plugin.torrent_info(torrent.infohash)
+        info = await plugin.torrent_info(torrent.infohash, torrent=torrent)
     except TrackerError as exc:
         log.debug("tracker lookup failed for %s: %s", torrent.name, exc)
-        return False
-    if info is None:
-        return False
+        return None
+    if info is None or info.exists is None:
+        return None
 
-    if not info.exists:
+    if info.exists is False:
         # Authoritative: the site does not have this torrent any more. Replace
         # softer findings with the terminal one so we stop retrying.
         if Ailment.UNREGISTERED not in diagnosis.ailments:
@@ -259,9 +266,13 @@ async def enrich(diagnosis: Diagnosis, plugin: TrackerPlugin | None, rules: Rule
                 f for f in diagnosis.findings if f.ailment is not Ailment.TRACKER_DOWN
             ]
             diagnosis.findings.append(
-                Finding(Ailment.UNREGISTERED, f"{plugin.name} no longer lists this torrent")
+                Finding(
+                    Ailment.UNREGISTERED,
+                    f"{plugin.name} no longer lists this torrent",
+                    source="lookup",
+                )
             )
-        return True
+        return False
 
     # The torrent exists, so a "tracker down" reading was a transient blip.
     diagnosis.findings = [f for f in diagnosis.findings if f.ailment is not Ailment.UNREGISTERED]

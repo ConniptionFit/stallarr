@@ -248,6 +248,8 @@ class QbittorrentClient:
             category=raw.get("category", "") or "",
             tags=tags,
             save_path=raw.get("save_path", "") or "",
+            content_path=raw.get("content_path", "") or "",
+            comment=raw.get("comment", "") or "",
             eta=int(raw.get("eta", 0)),
             availability=float(raw.get("availability", 0.0) or 0.0),
         )

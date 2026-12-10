@@ -6,7 +6,8 @@ Config (data/config.json):
       "enabled": true,
       "url": "https://oldtoons.world",
       "api_key": "<Settings -> Security -> API Token>",
-      "passkey": "<your RSS key / passkey>"
+      "passkey": "<announce passkey: the segment after /announce/ in your announce URL>",
+      "rsskey": "<RSS key, used for .torrent download links>"
     }
 
 `extra_hosts` is the escape hatch if the site announces from a domain not listed

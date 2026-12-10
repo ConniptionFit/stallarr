@@ -99,6 +99,12 @@ class Torrent:
     category: str = ""
     tags: list[str] = field(default_factory=list)
     save_path: str = ""
+    #: Where the content lives on disk; two torrents sharing one are
+    #: cross-seeds and deleting the files of one would break the other.
+    content_path: str = ""
+    #: The .torrent's comment. UNIT3D writes <site>/torrents/<id> here, which is
+    #: how a lookup finds its own id without searching.
+    comment: str = ""
     eta: int = 0
     availability: float = 0.0
     trackers: list[TrackerEntry] = field(default_factory=list)
@@ -172,6 +178,11 @@ AILMENT_SEVERITY: dict[Ailment, Severity] = {
 class Finding:
     ailment: Ailment
     detail: str
+    #: Where the finding came from: "announce" (the tracker's own announce
+    #: message), "lookup" (an API or page lookup), or "" for local rules. A
+    #: deletion rests on this: an empty lookup is a weaker reading than a
+    #: message the tracker itself sent (see recovery/reap.py).
+    source: str = ""
 
     @property
     def severity(self) -> Severity:
@@ -382,7 +393,9 @@ class TrackerTorrentInfo:
     name: str | None = None
     seeders: int | None = None
     leechers: int | None = None
-    exists: bool = True
+    #: True: the site has it. False: the site says it is gone (an explicit 404
+    #: for its own id, never an empty search). None: could not determine.
+    exists: bool | None = True
     seedtime_required: int | None = None
     seedtime_current: int | None = None
     hit_and_run: bool = False

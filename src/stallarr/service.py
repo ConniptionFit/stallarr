@@ -426,10 +426,10 @@ class StallarrService:
             # torrents that have been superseded, and that verdict turns a
             # permanently stuck "problem" into "safe to remove".
             worth_asking = not self._already_escalated(torrent) or torrent.infohash in recheck
-            if not diagnosis.healthy and worth_asking and await enrich(
-                diagnosis, plugin, self.cfg.rules
-            ):
-                await db.mark_verified(torrent.infohash)
+            if not diagnosis.healthy and worth_asking:
+                answer = await enrich(diagnosis, plugin, self.cfg.rules)
+                if answer is not None:
+                    await db.mark_verified(torrent.infohash)
 
             # Applied after enrichment so it can overrule it, and outside the
             # escalation guard: a torrent we gave up on is exactly the one most
@@ -921,7 +921,7 @@ class StallarrService:
         if diagnosis.healthy:
             return {"ok": True, "message": "torrent looks healthy — nothing to do"}
 
-        if await enrich(diagnosis, plugin, self.cfg.rules):
+        if await enrich(diagnosis, plugin, self.cfg.rules) is not None:
             await db.mark_verified(infohash)
         result = await self.engine.repair(diagnosis)
         if result is None:

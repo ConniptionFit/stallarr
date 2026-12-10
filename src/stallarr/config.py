@@ -233,8 +233,11 @@ class TrackerConfig(BaseModel):
     url: str = ""
     #: UNIT3D API token / Torznab apikey / etc.
     api_key: str = ""
-    #: Announce passkey, when the site exposes one separately.
+    #: Announce passkey, when the site exposes one separately. Announce URLs only.
     passkey: str = ""
+    #: UNIT3D's RSS key. Download links only: it is a different secret from the
+    #: announce passkey, and the two are not interchangeable.
+    rsskey: str = ""
     #: Raw Cookie header for sites without a usable API. Escape hatch for
     #: "copy the whole Cookie line out of devtools"; wins over the split fields
     #: below because it can carry cookies beyond uid/pass that a site needs.
@@ -565,6 +568,7 @@ _ENV_MAP = {
 _TRACKER_ENV_FIELDS = (
     "api_key",
     "passkey",
+    "rsskey",
     "cookie_uid",
     "cookie_pass",
     "cookie",

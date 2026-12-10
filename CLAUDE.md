@@ -263,7 +263,17 @@ next rung during a cooldown would defeat the point of the cooldown.
 
 **Unregistered is terminal.** It escalates immediately and never retries. The
 only authoritative sources are the tracker's own announce message or
-`torrent_info(...).exists == False` — never a timeout.
+`torrent_info(...).exists is False`, which means the site said "no such torrent"
+for its *own id* (HTTP 404 on `/api/torrents/<id>` for UNIT3D) — never a
+timeout, a size or name mismatch, or an empty search. `exists` is a tri-state:
+`None` is "could not tell", and `enrich` returns `True`, `False` or `None` the
+same way, stamping `tracker_checks` only on a real answer. Stock UNIT3D has no
+info_hash filter (an unknown parameter is ignored and the default listing comes
+back), so a lookup goes through the id UNIT3D writes into the .torrent comment
+(`Torrent.comment`), falling back to a name-and-size match that can find a
+torrent but never prove it gone. IPTorrents pages are judged by a positive marker
+(`options.search_marker`, `options.seeding_marker`): an unrecognised page raises
+instead of reading "gone" or "nothing owed".
 
 **Idle seeds are healthy.** Seeding something nobody wants is normal. Upload is
 only flagged when the tracker reports leechers *and* we have no peers, or when

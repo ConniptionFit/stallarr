@@ -137,8 +137,8 @@ async def test_missing_freeleech_reads_as_unknown_not_zero():
     assert row.free_pct is None and row.leechers is None
 
 
-def test_unit3d_can_browse_and_fetch_by_id_with_a_passkey():
-    plugin = Unit3dPlugin(TrackerConfig(enabled=True, api_key="tok", passkey="pk"))
+def test_unit3d_can_browse_and_fetch_by_id_with_an_rsskey():
+    plugin = Unit3dPlugin(TrackerConfig(enabled=True, api_key="tok", rsskey="rk"))
     assert Capability.BROWSE in plugin.capabilities
     assert Capability.TORRENT_FILE_BY_ID in plugin.capabilities
     assert Capability.TORRENT_FILE_BY_ID not in Unit3dPlugin(TrackerConfig(api_key="t")).capabilities

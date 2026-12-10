@@ -6,7 +6,8 @@ Config (data/config.json):
       "enabled": true,
       "url": "https://darkpeers.org",
       "api_key": "<Settings -> Security -> API Token>",
-      "passkey": "<your RSS key / passkey>"
+      "passkey": "<announce passkey: the segment after /announce/ in your announce URL>",
+      "rsskey": "<RSS key, used for .torrent download links>"
     }
 
 If the announce host differs from the web host, add:

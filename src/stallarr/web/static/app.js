@@ -1343,6 +1343,8 @@ const TRACKER_FIELDS = [
     hint: 'On UNIT3D sites: Settings → Security → API Tokens.' },
   { name: 'passkey', label: 'Announce passkey', secret: true,
     hint: 'Never supplied by Prowlarr. Copy it out of any existing announce URL in qBittorrent — the segment between the host and /announce.' },
+  { name: 'rsskey', label: 'RSS key', secret: true,
+    hint: 'UNIT3D only, and a different secret from the announce passkey. Used for .torrent download links. Find it under your profile → Settings → Security → RID / RSS key.' },
   { name: 'cookie_uid', label: 'Cookie · uid', secret: true,
     hint: 'Firefox: Shift+F9 → Cookies → the site → value of the "uid" row.' },
   { name: 'cookie_pass', label: 'Cookie · pass', secret: true,
@@ -1363,7 +1365,7 @@ const TRACKER_FIELDS = [
 
 /** Fields to render for one plugin, per its declared credential_fields. */
 function fieldsFor(plugin) {
-  const creds = plugin.credential_fields || ['api_key', 'passkey'];
+  const creds = plugin.credential_fields || ['api_key', 'passkey', 'rsskey'];
   return TRACKER_FIELDS.filter((f) => f.always || creds.includes(f.name));
 }
 
