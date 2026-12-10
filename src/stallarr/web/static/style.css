@@ -462,3 +462,40 @@ input:focus-visible, select:focus-visible { outline-offset: 0; }
   * { animation: none !important; transition: none !important; }
 }
 #theme-pick { width: auto; }
+
+/* --- home -------------------------------------------------------------- */
+.home-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 24px; padding: 22px 24px; }
+.home-hero h2 { margin: 2px 0 10px; font-size: 26px; font-weight: 700; letter-spacing: -.4px; }
+.home-hero.all-clear h2 { color: var(--text-ok); }
+.home-hero p { margin: 0; }
+.home-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.home-chips a.pill { text-decoration: none; font-size: 12px; padding: 3px 10px; }
+.home-hero-action { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 320px; text-align: right; }
+.home-hero-action button { min-height: 44px; padding: 0 18px; font-size: 15px; }
+.home-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.home-group .card-head h2 { display: flex; align-items: center; gap: 8px; font-size: 17px; }
+table.queue td.text > div:first-child { color: var(--text); }
+table.queue td.actions { white-space: normal; }
+table.queue td.actions button { margin: 0 4px 4px 0; }
+.home-group > button.tiny { margin-top: 10px; }
+.home-recent { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.home-recent li { overflow-wrap: anywhere; }
+.home-recent a { color: inherit; }
+.ok-text { color: var(--text-ok); }
+.bad-text { color: var(--text-crit); }
+.home-more > summary { cursor: pointer; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; list-style: none; }
+.home-more > summary::-webkit-details-marker { display: none; }
+.home-more > summary::before { content: "▸"; color: var(--muted); }
+.home-more[open] > summary::before { content: "▾"; }
+.home-more > summary h2 { margin: 0; font-size: 15px; display: inline; }
+.home-more[open] > summary { margin-bottom: 16px; }
+@media (max-width: 640px) {
+  .home-hero-action { align-items: stretch; max-width: none; text-align: left; width: 100%; }
+  table.queue td.actions { white-space: normal; }
+}
+table.queue { table-layout: fixed; min-width: 760px; }
+table.queue th:nth-child(1) { width: 32%; }
+table.queue th:nth-child(2) { width: 11%; }
+table.queue th:nth-child(3) { width: 33%; }
+table.queue th:nth-child(4) { width: 24%; }
+table.queue td.name a { overflow-wrap: anywhere; }

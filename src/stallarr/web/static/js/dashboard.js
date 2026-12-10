@@ -67,18 +67,20 @@ async function refreshOnce() {
 
     // Rebuilding the dashboard's tables while another tab is showing is pure
     // DOM churn: clicking back to it calls refresh() first anyway.
+    state.lastStatus = status;
     if (state.activeTab === 'dashboard') {
-      renderStats(status);
-      renderProblems(status);
-      renderRepairs(status.repairs || {});
-      renderLibrary(status.library || {});
-      renderIssues(state.issues);
-      renderSeedingMetrics(status.seeding || {});
-      renderSeedingUnmatched(status.seeding_unmatched || []);
+      renderHome(status);
       renderBreakers(status.deletion_blocks || []);
-      renderCondemned(status.condemned || []);
-      renderDeadDownloads(status.dead_downloads || []);
-      await loadTrend();
+      await loadHomeRecent();
+      // Everything under "All numbers" is only built while it is open.
+      if ($('#home-more').open) {
+        renderStats(status);
+        renderProblems(status);
+        renderRepairs(status.repairs || {});
+        renderLibrary(status.library || {});
+        renderSeedingMetrics(status.seeding || {});
+        await loadTrend();
+      }
     }
     if (state.activeTab === 'torrents') await loadTorrents();
     if (state.activeTab === 'history') await loadHistory();
@@ -164,63 +166,6 @@ function renderBreakers(blocks) {
       <td><strong>${b.fraction === null ? '—' : `${(b.fraction * 100).toFixed(0)}%`}</strong></td>
       <td class="muted">${(b.limit * 100).toFixed(0)}%</td>
       <td class="text">${clamp(b.reason)}</td>
-    </tr>`).join('');
-}
-
-/** What is queued for deletion, and why it has not happened yet. */
-function renderCondemned(rows) {
-  $('#condemned-card').hidden = !rows.length;
-  if (!rows.length) return;
-
-  const bytesAtRisk = rows.reduce((sum, r) => sum + (r.size || 0), 0);
-  $('#condemned-meta').textContent =
-    `${rows.length} torrent(s) · ${bytes(bytesAtRisk)}`;
-
-  $('#condemned-body').innerHTML = rows.map((r) => `
-    <tr>
-      <td class="name">${esc(r.name)}</td>
-      <td>${pill(r.tracker_name || r.tracker)}</td>
-      <td class="num">${bytes(r.size)}</td>
-      <td class="muted num">${ago(r.first_at)}</td>
-      <td class="muted text">${esc(r.status)}</td>
-      <td class="actions">
-        <button class="tiny" data-keep="${esc(r.infohash)}" data-name="${esc(r.name)}">Keep</button>
-      </td>
-    </tr>`).join('');
-
-  $$('[data-keep]', $('#condemned-body')).forEach((btn) => btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    try {
-      const res = await api(`/condemned/${btn.dataset.keep}/keep`, {
-        method: 'POST',
-        body: JSON.stringify({ name: btn.dataset.name }),
-      });
-      toast(res.detail, 'good');
-    } catch (err) { toast(err.message, 'bad'); }
-    refresh();
-  }));
-}
-
-/** Downloads that will never finish, with what was done or why nothing was.
- *
- *  "Held" and "kept" rows are the point of this card: a dead download left in
- *  place because removing it could cost a hit-and-run must be visible, or it
- *  reads as stallarr not noticing.
- */
-function renderDeadDownloads(rows) {
-  $('#dead-card').hidden = !rows.length;
-  if (!rows.length) return;
-
-  $('#dead-meta').textContent = `${rows.length} download(s)`;
-  $('#dead-body').innerHTML = rows.map((r) => `
-    <tr>
-      <td class="name">${esc(r.name)}</td>
-      <td>${pill(r.tracker_name || r.tracker)}</td>
-      <td class="num">${pct(r.progress)}</td>
-      <td class="num">${bytes(r.downloaded)}</td>
-      <td class="muted num">${r.idle_hours}h</td>
-      <td class="muted">${r.managed_by ? esc(r.managed_by) : '—'}</td>
-      <td class="muted text">${clamp(r.status)}</td>
     </tr>`).join('');
 }
 
@@ -310,18 +255,6 @@ function sparkline(values) {
     .join(' ');
   return `<svg class="spark" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none"
     role="img" aria-hidden="true"><polyline points="${points}"/></svg>`;
-}
-
-/** Seeding the tracker wants that no local torrent satisfies. */
-function renderSeedingUnmatched(rows) {
-  $('#seeding-unmatched-card').hidden = !rows.length;
-  if (!rows.length) return;
-  $('#seeding-unmatched-body').innerHTML = rows.map((r) => `
-    <tr>
-      <td>${pill(r.tracker)}</td>
-      <td class="name">${esc(r.name)}</td>
-      <td class="text">${clamp(r.detail)}</td>
-    </tr>`).join('');
 }
 
 /** The headline tiles, grouped by the question each group answers.
@@ -549,35 +482,6 @@ function renderLibrary(lib) {
       <td class="muted num">${rate(r.upspeed)}</td>
       <td>${totalUp ? pct(r.uploaded / totalUp) : '—'}</td>
     </tr>`).join('');
-}
-
-function renderIssues(issues) {
-  const body = $('#issues-table tbody');
-  $('#issues-meta').textContent = issues.length ? `${issues.length} torrent(s) need attention` : '';
-
-  if (!issues.length) {
-    body.innerHTML = '<tr><td colspan="5" class="empty">Nothing wrong — everything is seeding happily.</td></tr>';
-    return;
-  }
-  body.innerHTML = issues.map(rowForIssue).join('');
-  wireRowActions(body);
-}
-
-function rowForIssue(item) {
-  const findings = item.findings.map((f) =>
-    `<div class="finding-line">${pill(label(f.ailment))} ${clamp(f.detail)}</div>`).join('');
-  return `
-    <tr>
-      <td><span class="dot ${SEV[item.severity] || 'info'}" title="${esc(item.severity_name)}"></span></td>
-      <td class="name"><a href="#" data-detail="${esc(item.infohash)}">${esc(item.name)}</a></td>
-      <td class="text">${findings}</td>
-      <td>${item.tracker ? `${pill(item.tracker)}` : '<span class="muted">unmatched</span>'}</td>
-      <td class="actions">
-        <button class="tiny" data-repair="${esc(item.infohash)}">Repair</button>
-        <button class="tiny" data-reset="${esc(item.infohash)}">Reset</button>
-        <button class="tiny" data-ignore="${esc(item.infohash)}">Ignore</button>
-      </td>
-    </tr>`;
 }
 
 function wireRowActions(root) {
